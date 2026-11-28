@@ -135,14 +135,14 @@ cp -f "$ROOT/VERSION" "$PREFIX/VERSION"
 cp -a "$ROOT/docs/." "$PREFIX/docs/"
 cp -f "$ROOT/apache/"*.example "$PREFIX/apache/" 2>/dev/null || true
 
-# API runs under Marker's interpreter (bin/run-api.sh), so install the thin
-# HTTP stack into that venv. Keep a small local venv as UI fallback only.
-SERVER_DEPS=(fastapi uvicorn python-multipart httpx click requests pypdf six)
+# Server runs under Marker's interpreter (bin/run-server.sh), so install the
+# thin HTTP stack into that venv. Also keep a small local venv for tooling.
+SERVER_DEPS=(fastapi uvicorn python-multipart click requests pypdf six)
 if [[ -x "$MARKER_HOME/venv/bin/pip" ]]; then
   "$MARKER_HOME/venv/bin/pip" install -U pip setuptools wheel
   "$MARKER_HOME/venv/bin/pip" install "${SERVER_DEPS[@]}"
 else
-  echo "WARNING: $MARKER_HOME/venv missing; API deps not installed into Marker."
+  echo "WARNING: $MARKER_HOME/venv missing; server deps not installed into Marker."
 fi
 if [[ ! -x "$PREFIX/venv/bin/python" ]]; then
   "$PYTHON_BIN" -m venv "$PREFIX/venv"
@@ -218,16 +218,15 @@ else
 fi
 
 UNIT_DIR=/etc/systemd/system
-sed -e "s|/opt/marker-server/0.1.0|$PREFIX|g" \
+# Drop legacy split API/UI units from older installs.
+systemctl stop marker-server-api.service marker-server-ui.service 2>/dev/null || true
+systemctl disable marker-server-api.service marker-server-ui.service 2>/dev/null || true
+rm -f "$UNIT_DIR/marker-server-api.service" "$UNIT_DIR/marker-server-ui.service"
+sed -e "s|/opt/marker-server/0.2.0|$PREFIX|g" \
     -e "s|^User=marker$|User=$MARKER_USER|" \
     -e "s|^Group=marker$|Group=$MARKER_USER|" \
     -e "s|/var/lib/marker-server|$MARKER_STATE_DIR|g" \
-  "$ROOT/systemd/marker-server-api.service" > "$UNIT_DIR/marker-server-api.service"
-sed -e "s|/opt/marker-server/0.1.0|$PREFIX|g" \
-    -e "s|^User=marker$|User=$MARKER_USER|" \
-    -e "s|^Group=marker$|Group=$MARKER_USER|" \
-    -e "s|/var/lib/marker-server|$MARKER_STATE_DIR|g" \
-  "$ROOT/systemd/marker-server-ui.service" > "$UNIT_DIR/marker-server-ui.service"
+  "$ROOT/systemd/marker-server.service" > "$UNIT_DIR/marker-server.service"
 
 ln -sfn "$PREFIX" /opt/marker-server/current
 systemctl daemon-reload
@@ -270,4 +269,4 @@ if [[ ! -x "$MARKER_HOME/venv/bin/python" ]]; then
   echo "           Install vanilla Marker first, then set marker.home in config.json."
 fi
 echo "  Edit llm.* and runtime.cuda_visible_devices in config.json, then:"
-echo "    sudo systemctl enable --now marker-server-api.service marker-server-ui.service"
+echo "    sudo systemctl enable --now marker-server.service"

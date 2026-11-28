@@ -138,17 +138,21 @@ stop_user_processes() {
 MARKER_HOME="$(resolve_marker_home)"
 
 echo "==> Stopping marker-server services"
-systemctl stop marker-server-api.service marker-server-ui.service 2>/dev/null || true
-systemctl disable marker-server-api.service marker-server-ui.service 2>/dev/null || true
+systemctl stop marker-server.service \
+  marker-server-api.service marker-server-ui.service 2>/dev/null || true
+systemctl disable marker-server.service \
+  marker-server-api.service marker-server-ui.service 2>/dev/null || true
 
 # Before deleting PREFIX / state: stop detached OCR servers while sentinels exist.
 stop_ocr_servers
 
 echo "==> Removing systemd units"
-rm -f /etc/systemd/system/marker-server-api.service \
+rm -f /etc/systemd/system/marker-server.service \
+      /etc/systemd/system/marker-server-api.service \
       /etc/systemd/system/marker-server-ui.service
 systemctl daemon-reload
-systemctl reset-failed marker-server-api.service marker-server-ui.service 2>/dev/null || true
+systemctl reset-failed marker-server.service \
+  marker-server-api.service marker-server-ui.service 2>/dev/null || true
 
 if [[ "$REMOVE_ALL" -eq 1 ]]; then
   echo "==> Removing all installs under /opt/marker-server"

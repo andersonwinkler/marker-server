@@ -1,188 +1,8 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-'''Browser UI for Marker: upload, poll job progress, download result.'''
-
-import os
-
-import httpx
-import uvicorn
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
-
-from http_limits import max_upload_bytes, reject_oversized_content_length
-
-MARKER_API = os.getenv('MARKER_API_BASE', 'http://127.0.0.1:8001').rstrip('/')
-
-
-def _forward_auth(request: Request, extra=None):
-    '''Pass the browser's Bearer token through to the API (no server-side key).'''
-    headers = dict(extra or {})
-    auth = request.headers.get('authorization')
-    if auth:
-        headers['Authorization'] = auth
-    return headers
-
-
-PAGE = '''<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Marker</title>
-<style>
-  :root { color-scheme: light; }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    font: 16px/1.45 "Segoe UI", system-ui, sans-serif;
-    background: #f4f1ea;
-    color: #1c1915;
-  }
-  main { max-width: 820px; margin: 0 auto; padding: 32px 20px 64px; }
-  h1 { font-size: 28px; font-weight: 650; margin: 0 0 4px; }
-  p.lead { margin: 0 0 24px; color: #5c564c; }
-  form { display: grid; gap: 14px; }
-  .drop {
-    border: 1.5px dashed #8a8175;
-    background: #fffdf8;
-    border-radius: 12px;
-    min-height: 160px;
-    display: grid;
-    place-items: center;
-    text-align: center;
-    padding: 24px;
-    cursor: pointer;
-  }
-  .drop.over { border-color: #1c1915; background: #fff; }
-  .drop strong { display: block; font-size: 18px; }
-  .drop span { color: #5c564c; }
-  input[type="file"] { display: none; }
-  .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
-  label.field { display: grid; gap: 4px; font-size: 13px; color: #5c564c; flex: 1; }
-  label.field input, label.field select {
-    font: inherit; color: inherit; background: #fffdf8;
-    border: 1px solid #c9c1b4; border-radius: 8px; padding: 8px 10px;
-  }
-  label.check { display: flex; align-items: center; gap: 8px; font-size: 14px; }
-  button {
-    font: inherit; background: #1c1915; color: #f4f1ea;
-    border: 0; border-radius: 8px; padding: 10px 16px; cursor: pointer;
-  }
-  button:disabled { opacity: 0.55; cursor: wait; }
-  button.secondary { background: transparent; color: #1c1915; border: 1px solid #1c1915; }
-  #status { min-height: 1.4em; color: #5c564c; }
-  #status.error { color: #8d2a2a; }
-  #result { display: none; margin-top: 8px; }
-  .actions { display: flex; gap: 8px; margin: 8px 0 12px; flex-wrap: wrap; }
-  pre, iframe {
-    width: 100%; margin: 0; background: #fffdf8; border: 1px solid #c9c1b4;
-    border-radius: 12px;
-  }
-  pre { white-space: pre-wrap; padding: 16px; max-height: 480px; overflow: auto; }
-  iframe { height: 480px; border: 1px solid #c9c1b4; }
-  .bar {
-    height: 8px; background: #e4ddd2; border-radius: 999px; overflow: hidden;
-    display: none; margin-top: 8px;
-  }
-  .bar > span { display: block; height: 100%; width: 0; background: #1c1915; }
-  #gate, #app { display: none; }
-  #gate.active, #app.active { display: block; }
-  .foot {
-    margin-top: 40px; padding-top: 16px; border-top: 1px solid #e4ddd2;
-    font-size: 12px; color: #8a8175;
-  }
-  .foot button.linkish {
-    font: inherit; font-size: 12px; background: none; border: 0; padding: 0;
-    color: #8a8175; text-decoration: underline; cursor: pointer;
-  }
-  .foot button.linkish:hover { color: #5c564c; }
-</style>
-</head>
-<body>
-<main>
-  <section id="gate">
-    <h1>Marker</h1>
-    <p class="lead">Enter the server API key. By default it lasts for this tab only; tick Remember to keep it on this computer until you clear it.</p>
-    <form id="keyform">
-      <label class="field">API key
-        <input id="keyinput" name="api_key" type="password" autocomplete="off" spellcheck="false" required>
-      </label>
-      <label class="check"><input type="checkbox" id="remember" name="remember"> Remember on this computer</label>
-      <div class="row">
-        <button type="submit">Continue</button>
-      </div>
-      <p id="keystatus" class="error"></p>
-    </form>
-  </section>
-
-  <section id="app">
-    <h1>Marker</h1>
-    <p class="lead">Drop a file, or choose one. Long documents are converted in page blocks; progress updates while you wait.</p>
-    <form id="form">
-      <label class="drop" id="drop">
-        <input id="file" type="file" accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,.tif,.tiff,.bmp,.docx,.pptx,.xlsx,.html,.htm,.epub,application/pdf">
-        <div><strong>Drop a file here</strong><span id="filename">PDF, image, Word, PowerPoint, Excel, HTML, or EPUB</span></div>
-      </label>
-      <div><button type="button" id="pick" class="secondary">Choose a file</button></div>
-      <div class="row">
-        <label class="field">Profile
-          <select name="profile">
-            <option value="clean">Clean markdown</option>
-            <option value="paginated">Paginated markdown</option>
-            <option value="rag">RAG chunks</option>
-            <option value="dual">Dual (clean md + chunks)</option>
-            <option value="layout">Layout JSON</option>
-            <option value="html">HTML</option>
-          </select>
-        </label>
-        <label class="field">Mode
-          <select name="mode">
-            <option value="balanced">Balanced</option>
-            <option value="fast">Fast</option>
-          </select>
-        </label>
-        <label class="field">Chunking
-          <select name="chunking">
-            <option value="auto">Auto</option>
-            <option value="on">On</option>
-            <option value="off">Off</option>
-          </select>
-        </label>
-        <label class="field">Pages
-          <input name="page_range" placeholder="all, or 0,5-10" autocomplete="off">
-        </label>
-      </div>
-      <label class="check"><input type="checkbox" name="force_ocr"> Force OCR on every page</label>
-      <label class="check"><input type="checkbox" name="use_llm" checked> Use vision LLM (server-configured)</label>
-      <label class="check"><input type="checkbox" name="text_only"> Text only (no images in output)</label>
-      <div><button id="go" type="submit">Convert</button></div>
-    </form>
-    <p id="status"></p>
-    <div class="bar" id="bar"><span id="barfill"></span></div>
-    <section id="result">
-      <div class="actions">
-        <button type="button" id="save" class="secondary">Download</button>
-        <button type="button" id="savezip" class="secondary">Download with images</button>
-      </div>
-      <pre id="preview"></pre>
-      <iframe id="frame" sandbox hidden></iframe>
-    </section>
-    <p class="foot"><button type="button" id="clearkey" class="linkish">Clear saved API key</button></p>
-  </section>
-</main>
-<script>
 const KEY_STORE = "marker-server-api-key";
 const REMEMBER_STORE = "marker-server-api-key-remember";
-// When served under Apache /marker/, root-absolute /convert hits the site
-// root instead of the UI. Derive the mount prefix from the page URL.
-const UI_BASE = (() => {
-  const path = window.location.pathname || "/";
-  const marker = path.match(/^(.*\\/marker)(?:\\/|$)/);
-  return marker ? marker[1] : "";
-})();
-function uiUrl(path) {
-  return UI_BASE + path;
-}
+// Relative to the UI page so a reverse-proxy prefix (e.g. /marker/) works
+// without rewriting fetch URLs — same pattern as transcribe-server.
+const API_BASE = "./api/v1";
 const gate = document.getElementById("gate");
 const app = document.getElementById("app");
 const keyform = document.getElementById("keyform");
@@ -243,12 +63,12 @@ function showApp() {
   keystatus.textContent = "";
 }
 async function probe(headers) {
-  return fetch(uiUrl("/jobs/__auth_probe__"), { headers: headers || {} });
+  return fetch(API_BASE + "/version", { headers: headers || {} });
 }
 async function validateKey(key) {
   const res = await probe({ "Authorization": "Bearer " + key });
   if (res.status === 401) return { ok: false, reason: "invalid" };
-  if (res.status === 404 || res.status === 200) return { ok: true };
+  if (res.status === 200) return { ok: true };
   if (res.status >= 500) return { ok: false, reason: "unavailable" };
   return { ok: false, reason: "unexpected" };
 }
@@ -318,6 +138,7 @@ document.getElementById("clearkey").addEventListener("click", () => {
 document.getElementById("pick").addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", () => {
   filename.textContent = fileInput.files[0] ? fileInput.files[0].name : "PDF, image, Word, PowerPoint, Excel, HTML, or EPUB";
+  drop.classList.toggle("has-file", !!fileInput.files[0]);
 });
 ["dragover", "dragenter"].forEach(ev => drop.addEventListener(ev, e => {
   e.preventDefault();
@@ -334,10 +155,11 @@ drop.addEventListener("drop", e => {
   dt.items.add(f);
   fileInput.files = dt.files;
   filename.textContent = f.name;
+  drop.classList.add("has-file");
 });
 
 function stem(name) {
-  return name.replace(/\\.[^.]+$/, "") || "document";
+  return name.replace(/\.[^.]+$/, "") || "document";
 }
 function ext(fmt) {
   return fmt === "markdown" ? "md" : fmt === "html" ? "html" : "json";
@@ -425,12 +247,12 @@ async function readJson(res) {
   } catch (err) {
     throw new Error(
       "Expected JSON from " + res.url + " (HTTP " + res.status + "), got: "
-      + text.slice(0, 120).replace(/\\s+/g, " "));
+      + text.slice(0, 120).replace(/\s+/g, " "));
   }
 }
 async function apiFetch(path, options) {
   const opts = options || {};
-  const res = await fetch(uiUrl(path), Object.assign({}, opts, {
+  const res = await fetch(API_BASE + path, Object.assign({}, opts, {
     headers: authHeaders(opts.headers)
   }));
   if (res.status === 401) {
@@ -469,7 +291,7 @@ form.addEventListener("submit", async e => {
   setProgress(0, 0);
   const started = Date.now();
   try {
-    const startRes = await apiFetch("/convert", { method: "POST", body });
+    const startRes = await apiFetch("/jobs", { method: "POST", body });
     const start = await readJson(startRes);
     if (!startRes.ok) throw new Error(detailMessage(start, "Upload failed"));
     const jobId = start.job_id;
@@ -543,94 +365,3 @@ document.getElementById("savezip").addEventListener("click", () => {
 });
 
 boot();
-</script>
-</body>
-</html>
-'''
-
-app = FastAPI()
-
-
-_CSP = (
-    "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline'; "
-    "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob:; "
-    "frame-src 'self'; "
-    "connect-src 'self'; "
-    "object-src 'none'; "
-    "base-uri 'none'")
-
-
-@app.get('/')
-def index():
-    return HTMLResponse(PAGE, headers={'Content-Security-Policy': _CSP})
-
-
-@app.post('/convert')
-async def convert(request: Request):
-    reject_oversized_content_length(request)
-    content_type = request.headers.get('content-type', '')
-    max_bytes = max_upload_bytes()
-    # Upload transfer only — conversion is async; no job-duration HTTP timeout.
-    timeout = httpx.Timeout(connect=30.0, read=600.0, write=600.0, pool=30.0)
-
-    async def body_iter():
-        total = 0
-        async for chunk in request.stream():
-            total += len(chunk)
-            if max_bytes > 0 and total > max_bytes:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f'Upload exceeds max_upload_bytes ({max_bytes})')
-            yield chunk
-
-    headers = _forward_auth(request, {'content-type': content_type})
-    cl = request.headers.get('content-length')
-    if cl:
-        headers['content-length'] = cl
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            upstream = await client.post(
-                f'{MARKER_API}/marker/upload',
-                content=body_iter(),
-                headers=headers)
-    except HTTPException as exc:
-        return JSONResponse(
-            status_code=exc.status_code, content={'detail': exc.detail})
-    return Response(
-        content=upstream.content,
-        status_code=upstream.status_code,
-        media_type='application/json')
-
-
-@app.get('/jobs/{job_id}')
-async def jobs_proxy(job_id: str, request: Request):
-    timeout = httpx.Timeout(30.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        upstream = await client.get(
-            f'{MARKER_API}/marker/jobs/{job_id}',
-            headers=_forward_auth(request))
-    return Response(
-        content=upstream.content,
-        status_code=upstream.status_code,
-        media_type='application/json')
-
-
-@app.get('/jobs/{job_id}/result')
-async def jobs_result_proxy(job_id: str, request: Request):
-    timeout = httpx.Timeout(120.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        upstream = await client.get(
-            f'{MARKER_API}/marker/jobs/{job_id}/result',
-            headers=_forward_auth(request))
-    return Response(
-        content=upstream.content,
-        status_code=upstream.status_code,
-        media_type='application/json')
-
-
-if __name__ == '__main__':
-    host = os.getenv('MARKER_UI_HOST', '127.0.0.1')
-    port = int(os.getenv('MARKER_UI_PORT', '8002'))
-    uvicorn.run(app, host=host, port=port)

@@ -114,7 +114,7 @@ def runtime_settings():
     worker_ready = rt.get('worker_ready_seconds')
     if worker_ready is None:
         worker_ready = env_int('MARKER_WORKER_READY_SECONDS', 1800)
-    # null → any readable path; [] → POST /marker disabled; else allowlist.
+    # null → any readable path; [] → POST /api/v1/jobs/path disabled; else allowlist.
     allowed = rt.get('allowed_input_dirs', [])
     if allowed is None:
         allowed_dirs = None
@@ -129,7 +129,6 @@ def runtime_settings():
         'torch_device': rt.get('torch_device', os.getenv('TORCH_DEVICE', 'cuda')),
         'host': rt.get('host', '127.0.0.1'),
         'port': int(rt.get('port', 8001)),
-        'ui_port': int(rt.get('ui_port', 8002)),
         'upload_dir': upload,
         'max_upload_bytes': int(max_upload),
         'job_ttl_seconds': int(job_ttl),

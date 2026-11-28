@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marker Server</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<main>
+  <section id="gate">
+    <h1>Marker Server</h1>
+    <p class="lead">Enter the server API key. By default it lasts for this tab only; tick Remember to keep it on this computer until you clear it.</p>
+    <form id="keyform">
+      <label class="field">API key
+        <input id="keyinput" name="api_key" type="password" autocomplete="off" spellcheck="false" required>
+      </label>
+      <label class="check"><input type="checkbox" id="remember" name="remember"> Remember on this computer</label>
+      <div class="row">
+        <button type="submit">Continue</button>
+      </div>
+      <p id="keystatus" class="error"></p>
+    </form>
+  </section>
+
+  <section id="app">
+    <h1>Marker Server</h1>
+    <p class="lead">Drop a file, or choose one. Long documents are converted in page blocks; progress updates while you wait.</p>
+    <form id="form">
+      <label class="drop" id="drop">
+        <input id="file" type="file" accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,.tif,.tiff,.bmp,.docx,.pptx,.xlsx,.html,.htm,.epub,application/pdf">
+        <div><span class="drop-icon">📁</span><strong>Drop a file here</strong><span id="filename">PDF, image, Word, PowerPoint, Excel, HTML, or EPUB</span></div>
+      </label>
+      <div><button type="button" id="pick" class="secondary">Choose a file</button></div>
+      <div class="row">
+        <label class="field">Profile
+          <select name="profile">
+            <option value="clean">Clean markdown</option>
+            <option value="paginated">Paginated markdown</option>
+            <option value="rag">RAG chunks</option>
+            <option value="dual">Dual (clean md + chunks)</option>
+            <option value="layout">Layout JSON</option>
+            <option value="html">HTML</option>
+          </select>
+        </label>
+        <label class="field">Mode
+          <select name="mode">
+            <option value="balanced">Balanced</option>
+            <option value="fast">Fast</option>
+          </select>
+        </label>
+        <label class="field">Chunking
+          <select name="chunking">
+            <option value="auto">Auto</option>
+            <option value="on">On</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+        <label class="field">Pages
+          <input name="page_range" placeholder="all, or 0,5-10" autocomplete="off">
+        </label>
+      </div>
+      <label class="check"><input type="checkbox" name="force_ocr"> Force OCR on every page</label>
+      <label class="check"><input type="checkbox" name="use_llm" checked> Use vision LLM (server-configured)</label>
+      <label class="check"><input type="checkbox" name="text_only"> Text only (no images in output)</label>
+      <div><button id="go" type="submit">Convert</button></div>
+    </form>
+    <p id="status"></p>
+    <div class="bar" id="bar"><span id="barfill"></span></div>
+    <section id="result">
+      <div class="actions">
+        <button type="button" id="save" class="download">Download</button>
+        <button type="button" id="savezip" class="download">Download with images</button>
+      </div>
+      <pre id="preview"></pre>
+      <iframe id="frame" sandbox hidden></iframe>
+    </section>
+    <p class="foot"><button type="button" id="clearkey" class="linkish">Clear saved API key</button></p>
+  </section>
+</main>
+<script src="./app.js"></script>
+</body>
+</html>

@@ -12,12 +12,13 @@ import os
 import re
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Optional
 
 import click
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
@@ -55,7 +56,7 @@ def _safe_upload_basename(name):
 
 def _path_allowed(filepath: str) -> bool:
     '''
-    Enforce runtime.allowed_input_dirs for POST /marker.
+    Enforce runtime.allowed_input_dirs for POST /api/v1/jobs/path.
     None → any path; [] → disabled; else must sit under an allowlisted dir.
     '''
     allowed = runtime_settings().get('allowed_input_dirs')
@@ -99,15 +100,16 @@ app = FastAPI(
         'PDF/document conversion with job progress and page chunking. '
         'When auth.api_key is set, send Authorization: Bearer <key>.'),
     lifespan=lifespan,
-    # Custom /docs and /redoc below use relative openapi.json (proxy-friendly).
+    # Custom /api/docs and /api/redoc below use relative openapi.json
+    # (proxy-friendly under a /marker/ prefix).
     docs_url=None,
-    redoc_url=None)
+    redoc_url=None,
+    openapi_url='/api/openapi.json')
 
 
 @app.middleware('http')
 async def limit_upload_content_length(request: Request, call_next):
-    if request.method == 'POST' and request.url.path.rstrip('/').endswith(
-            '/marker/upload'):
+    if request.method == 'POST' and request.url.path.rstrip('/') == '/api/v1/jobs':
         try:
             reject_oversized_content_length(request)
         except HTTPException as exc:
@@ -130,9 +132,9 @@ def custom_openapi():
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'VERSION')
     try:
         with open(ver_path, encoding='utf-8') as fp:
-            version = fp.read().strip() or '0.1.0'
+            version = fp.read().strip() or '0.2.0'
     except OSError:
-        version = '0.1.0'
+        version = '0.2.0'
     schema = get_openapi(
         title=app.title,
         version=version,
@@ -145,39 +147,63 @@ def custom_openapi():
 app.openapi = custom_openapi
 
 
-@app.get('/')
-async def root():
-    # Relative hrefs so links work behind a reverse-proxy prefix (e.g. /marker-api/).
-    return HTMLResponse(
-        '''
-<h1>Marker API</h1>
-<ul>
-  <li><a href="docs">API Documentation</a></li>
-  <li><a href="redoc">ReDoc</a></li>
-  <li><a href="version">Package / LLM provenance</a></li>
-  <li><code>POST /marker/upload</code> → <code>{job_id}</code></li>
-  <li><code>GET /marker/jobs/{job_id}</code> → progress <code>done</code>/<code>total</code></li>
-  <li><code>GET /marker/jobs/{job_id}/result</code> → final payload</li>
-</ul>
-''')
+# style-src keeps 'unsafe-inline' so HTML-profile previews (iframe srcdoc)
+# can render Marker output that uses inline styles.
+_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "frame-src 'self'; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'")
+
+# Static Web UI: explicit per-asset routes (mirrors transcribe-server).
+# Deliberately NOT a catch-all StaticFiles mount at '/': a catch-all matches
+# every path and can shadow /api routes. The page uses relative asset and
+# API paths (./style.css, ./api/v1/...), so a reverse-proxy prefix works.
+STATIC_DIR = Path(__file__).parent / 'static'
 
 
-@app.get('/docs', include_in_schema=False)
+def _static(name: str, media_type: str):
+    return FileResponse(
+        STATIC_DIR / name, media_type=media_type,
+        headers={'Content-Security-Policy': _CSP})
+
+
+@app.get('/', include_in_schema=False)
+@app.get('/index.html', include_in_schema=False)
+async def index_page():
+    return _static('index.html', 'text/html')
+
+
+@app.get('/style.css', include_in_schema=False)
+async def style_css():
+    return _static('style.css', 'text/css')
+
+
+@app.get('/app.js', include_in_schema=False)
+async def app_js():
+    return _static('app.js', 'text/javascript')
+
+
+@app.get('/api/docs', include_in_schema=False)
 async def swagger_ui():
-    '''Swagger UI with a relative OpenAPI URL (works under /marker-api/).'''
+    '''Swagger UI with a relative OpenAPI URL (works under /marker/).'''
     return get_swagger_ui_html(
         openapi_url='openapi.json',
         title=app.title + ' - Docs')
 
 
-@app.get('/redoc', include_in_schema=False)
+@app.get('/api/redoc', include_in_schema=False)
 async def redoc_ui():
     return get_redoc_html(
         openapi_url='openapi.json',
         title=app.title + ' - ReDoc')
 
 
-@app.get('/version')
+@app.get('/api/v1/version')
 async def version():
     '''Packages + marker.home. Never returns LLM URL/key.'''
     defaults = llm_defaults_from_env()
@@ -273,11 +299,11 @@ def _submit(filepath: str, options: dict, delete_filepath: bool = False) -> dict
     return jobs.status_dict(job)
 
 
-@app.post('/marker')
+@app.post('/api/v1/jobs/path')
 async def convert_pdf(params: CommonParams):
     '''
     Convert a server-local file. The path is never deleted after the job.
-    Prefer POST /marker/upload for untrusted clients.
+    Prefer POST /api/v1/jobs (multipart upload) for untrusted clients.
 
     Paths must sit under runtime.allowed_input_dirs (empty list disables this
     endpoint; null allows any path readable by the service user).
@@ -289,7 +315,8 @@ async def convert_pdf(params: CommonParams):
             status_code=403,
             detail=(
                 'filepath not under runtime.allowed_input_dirs '
-                '(empty allowlist disables POST /marker; use /marker/upload)'))
+                '(empty allowlist disables POST /api/v1/jobs/path; '
+                'use POST /api/v1/jobs)'))
     if not os.path.isfile(params.filepath):
         raise HTTPException(status_code=400, detail='filepath not found')
     options = _options_from_params(params)
@@ -298,7 +325,7 @@ async def convert_pdf(params: CommonParams):
     return _submit(params.filepath, options, delete_filepath=False)
 
 
-@app.post('/marker/upload')
+@app.post('/api/v1/jobs')
 async def convert_pdf_upload(
     request: Request,
     profile: Optional[str] = Form(default='clean'),
@@ -392,7 +419,7 @@ async def convert_pdf_upload(
     return _submit(upload_path, options, delete_filepath=True)
 
 
-@app.get('/marker/jobs/{job_id}')
+@app.get('/api/v1/jobs/{job_id}')
 async def job_status(job_id: str):
     jobs: JobManager = app_data['jobs']
     job = jobs.get(job_id)
@@ -401,7 +428,7 @@ async def job_status(job_id: str):
     return jobs.status_dict(job)
 
 
-@app.get('/marker/jobs/{job_id}/result')
+@app.get('/api/v1/jobs/{job_id}/result')
 async def job_result(job_id: str):
     '''
     Return the conversion payload. Results stay until job TTL or DELETE.
@@ -438,7 +465,7 @@ async def job_result(job_id: str):
     return payload
 
 
-@app.delete('/marker/jobs/{job_id}')
+@app.delete('/api/v1/jobs/{job_id}')
 async def job_cancel(job_id: str):
     '''
     Cancel a queued/running job, or release a finished job (free memory early).

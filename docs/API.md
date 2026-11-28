@@ -2,13 +2,13 @@
 
 Base URL (default): `http://127.0.0.1:8001`
 
-Interactive OpenAPI: `GET /docs` · ReDoc: `GET /redoc`
+Interactive OpenAPI: `GET /api/docs` · ReDoc: `GET /api/redoc` · Schema: `GET /api/openapi.json`
 
 All conversion work is **asynchronous**: submit a job, poll progress, fetch the result. Jobs run **one at a time** (FIFO). Vision LLM URL/key/model are **server-only** (`config.json`); clients never send them.
 
 ### Authentication
 
-When `auth.api_key` is set in `config.json` (or `MARKER_SERVER_API_KEY` is set), protect every route except `/`, `/docs`, `/redoc`, and `/openapi.json`:
+When `auth.api_key` is set in `config.json` (or `MARKER_SERVER_API_KEY` is set), protect every route except `/`, `/index.html`, `/style.css`, `/app.js`, `/api/docs`, `/api/redoc`, and `/api/openapi.json`:
 
 ```http
 Authorization: Bearer <auth.api_key>
@@ -16,7 +16,7 @@ Authorization: Bearer <auth.api_key>
 
 Missing or wrong key → `401` with `WWW-Authenticate: Bearer`. In Swagger UI, use **Authorize**.
 
-The browser UI on `:8002` is a thin proxy: the HTML page is public, asks for `auth.api_key` when the API requires it, stores it in `sessionStorage` by default (optional “Remember on this computer” → `localStorage`), and sends `Authorization: Bearer <key>` on `/convert` and `/jobs/…`. HTML result previews use `<iframe sandbox>` so document scripts cannot steal the key. Off localhost, terminate TLS in front of both ports.
+The browser UI on the same origin (`:8001`) is a thin client for this API: the page is public, asks for `auth.api_key` when the API requires it, stores it in `sessionStorage` by default (optional “Remember on this computer” → `localStorage`), and sends `Authorization: Bearer <key>` on API calls. HTML result previews use `<iframe sandbox>` so document scripts cannot steal the key. Off localhost, terminate TLS in front of the port.
 
 ---
 
@@ -24,29 +24,30 @@ The browser UI on `:8002` is a thin proxy: the HTML page is public, asks for `au
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `GET` | `/` | Short HTML index |
-| `GET` | `/version` | Versions + `marker.home` (no LLM secrets) |
-| `POST` | `/marker/upload` | Upload a file → start job |
-| `POST` | `/marker` | Convert a **server-local** path → start job |
-| `GET` | `/marker/jobs/{job_id}` | Job status + progress |
-| `GET` | `/marker/jobs/{job_id}/result` | Final payload |
-| `DELETE` | `/marker/jobs/{job_id}` | Cancel job |
+| `GET` | `/` | Bundled web UI |
+| `GET` | `/api/docs`, `/api/redoc`, `/api/openapi.json` | Swagger / ReDoc / schema |
+| `GET` | `/api/v1/version` | Versions + `marker.home` (no LLM secrets) |
+| `POST` | `/api/v1/jobs` | Upload a file → start job |
+| `POST` | `/api/v1/jobs/path` | Convert a **server-local** path → start job |
+| `GET` | `/api/v1/jobs/{job_id}` | Job status + progress |
+| `GET` | `/api/v1/jobs/{job_id}/result` | Final payload |
+| `DELETE` | `/api/v1/jobs/{job_id}` | Cancel job |
 
 Typical client flow:
 
 ```text
-POST /marker/upload
+POST /api/v1/jobs
         ↓
    { job_id, status, progress }
         ↓
-GET /marker/jobs/{job_id}   (repeat until status is done|failed|cancelled)
+GET /api/v1/jobs/{job_id}   (repeat until status is done|failed|cancelled)
         ↓
-GET /marker/jobs/{job_id}/result
+GET /api/v1/jobs/{job_id}/result
 ```
 
 ---
 
-## `GET /version`
+## `GET /api/v1/version`
 
 Returns install provenance. **Never** includes `openai_base_url` or `openai_api_key`.
 
@@ -54,7 +55,7 @@ Returns install provenance. **Never** includes `openai_base_url` or `openai_api_
 
 ```json
 {
-  "marker_server_config": "/opt/marker-server/0.1.0/config.json",
+  "marker_server_config": "/opt/marker-server/0.2.0/config.json",
   "marker_home": "/opt/marker/2.2.0",
   "marker_python": "/opt/marker/2.2.0/venv/bin/python",
   "marker_home_error": null,
@@ -131,7 +132,7 @@ Examples: `probe`, `plan`, `chunk`, `table_repair`, `seam_polish`, `stitch`, `co
 
 ---
 
-## `POST /marker/upload`
+## `POST /api/v1/jobs`
 
 Multipart form upload. Starts a job and returns immediately with a job object.
 
@@ -196,7 +197,7 @@ curl -sS \
   -F 'mode=balanced' \
   -F 'use_llm=false' \
   -F 'chunking=auto' \
-  http://127.0.0.1:8001/marker/upload
+  http://127.0.0.1:8001/api/v1/jobs
 ```
 
 RAG example:
@@ -208,12 +209,12 @@ curl -sS \
   -F 'block_text_format=plain' \
   -F 'filter_block_types=PageHeader,PageFooter' \
   -F 'image_delivery=none' \
-  http://127.0.0.1:8001/marker/upload
+  http://127.0.0.1:8001/api/v1/jobs
 ```
 
 ---
 
-## `POST /marker`
+## `POST /api/v1/jobs/path`
 
 Same conversion options as upload, but as **JSON**. The file must already exist on the server.
 
@@ -221,7 +222,7 @@ Same conversion options as upload, but as **JSON**. The file must already exist 
 
 `Content-Type: application/json`
 
-Body: same fields as [CommonParams](#post-markerupload) plus:
+Body: same fields as [CommonParams](#post-apiv1jobs) plus:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
@@ -243,14 +244,14 @@ Job object.
 
 ```bash
 # Requires runtime.allowed_input_dirs to include /data/inbox (default is []).
-curl -sS http://127.0.0.1:8001/marker \
+curl -sS http://127.0.0.1:8001/api/v1/jobs/path \
   -H 'Content-Type: application/json' \
   -d '{"filepath":"/data/inbox/doc.pdf","profile":"dual","use_llm":true,"llm_scope":"tables_equations"}'
 ```
 
 ---
 
-## `GET /marker/jobs/{job_id}`
+## `GET /api/v1/jobs/{job_id}`
 
 ### Response `200`
 
@@ -265,13 +266,13 @@ Job object with current `status`, `progress`, `stage`.
 ### Example
 
 ```bash
-curl -sS http://127.0.0.1:8001/marker/jobs/$ID
+curl -sS http://127.0.0.1:8001/api/v1/jobs/$ID
 # {"job_id":"…","status":"running","progress":{"done":2,"total":7},…}
 ```
 
 ---
 
-## `GET /marker/jobs/{job_id}/result`
+## `GET /api/v1/jobs/{job_id}/result`
 
 ### Response `200`
 
@@ -287,11 +288,11 @@ Conversion result (see [Result payload](#result-payload)) plus `job_id`.
 | `410` | `{ "detail": { "message": "Result expired", …job } }` | Job TTL elapsed (or result was released) |
 | `500` | `{ "success": false, "error": "…", …job }` | Conversion failed |
 
-Finished jobs (including the result payload) stay in memory until `runtime.job_ttl_seconds` (default 3600) or until `DELETE /marker/jobs/{id}`. `/result` is safe to retry after a dropped connection.
+Finished jobs (including the result payload) stay in memory until `runtime.job_ttl_seconds` (default 3600) or until `DELETE /api/v1/jobs/{id}`. `/result` is safe to retry after a dropped connection.
 
 ---
 
-## `DELETE /marker/jobs/{job_id}`
+## `DELETE /api/v1/jobs/{job_id}`
 
 Cancel an active job, or release a finished one early (free memory).
 
@@ -406,18 +407,18 @@ Updated job object (for a purged finished job, this is a final snapshot).
 ```bash
 BASE=http://127.0.0.1:8001
 
-JOB=$(curl -sS -F 'file=@doc.pdf' -F 'profile=clean' "$BASE/marker/upload")
+JOB=$(curl -sS -F 'file=@doc.pdf' -F 'profile=clean' "$BASE/api/v1/jobs")
 ID=$(printf '%s' "$JOB" | python3 -c 'import sys,json; print(json.load(sys.stdin)["job_id"])')
 
 while true; do
-  ST=$(curl -sS "$BASE/marker/jobs/$ID")
+  ST=$(curl -sS "$BASE/api/v1/jobs/$ID")
   echo "$ST"
   STATUS=$(printf '%s' "$ST" | python3 -c 'import sys,json; print(json.load(sys.stdin)["status"])')
   case "$STATUS" in done|failed|cancelled) break ;; esac
   sleep 2
 done
 
-curl -sS "$BASE/marker/jobs/$ID/result" -o result.json
+curl -sS "$BASE/api/v1/jobs/$ID/result" -o result.json
 ```
 
 Python sketch:
@@ -429,37 +430,25 @@ import requests
 base = 'http://127.0.0.1:8001'
 with open('doc.pdf', 'rb') as fp:
     r = requests.post(
-        f'{base}/marker/upload',
+        f'{base}/api/v1/jobs',
         files={'file': fp},
         data={'profile': 'rag', 'image_delivery': 'none'})
 r.raise_for_status()
 job_id = r.json()['job_id']
 
 while True:
-    st = requests.get(f'{base}/marker/jobs/{job_id}').json()
+    st = requests.get(f'{base}/api/v1/jobs/{job_id}').json()
     done, total = st['progress']['done'], st['progress']['total']
     print(st['status'], f'{done}/{total}')
     if st['status'] in ('done', 'failed', 'cancelled'):
         break
     time.sleep(2)
 
-result = requests.get(f'{base}/marker/jobs/{job_id}/result')
+result = requests.get(f'{base}/api/v1/jobs/{job_id}/result')
 result.raise_for_status()
 data = result.json()
 blocks = data.get('blocks') or []
 ```
-
----
-
-## UI proxy paths
-
-The browser UI (`:8002`) does not redefine the API; it proxies and forwards the browser’s Bearer token:
-
-| UI path | API path |
-|---------|----------|
-| `POST /convert` | `POST /marker/upload` |
-| `GET /jobs/{id}` | `GET /marker/jobs/{id}` |
-| `GET /jobs/{id}/result` | `GET /marker/jobs/{id}/result` |
 
 ---
 
@@ -470,7 +459,7 @@ The browser UI (`:8002`) does not redefine the API; it proxies and forwards the 
 3. **Concurrency:** submitting many jobs is fine; they queue. Only one runs. Don’t also run Marker CLI on the same GPU during a heavy job.
 4. **Chunking + `page_range`:** a non-empty `page_range` turns off auto page-block splitting for that request. Any request that includes HTML (`profile=html` or `include_html=true`) always uses a single Marker pass (no HTML stitcher).
 5. **Dual / mixed deliveries:** `profile=dual` (or any request that asks for both markdown and blocks) currently runs Marker once per output format. Expect roughly 2× GPU time until a single-build multi-render path lands.
-6. **`POST /marker` filepath:** converts a server-local path and **never** deletes it. Default `allowed_input_dirs: []` disables path convert (upload only). Set dirs or `null` (any readable path) to enable. Only uploads under `upload_dir` are removed after the job.
+6. **`POST /api/v1/jobs/path`:** converts a server-local path and **never** deletes it. Default `allowed_input_dirs: []` disables path convert (upload only). Set dirs or `null` (any readable path) to enable. Only uploads under `upload_dir` are removed after the job.
 7. **Upload size:** capped by `runtime.max_upload_bytes` (default 512 MiB); also set `LimitRequestBody` on the reverse proxy. Non-PDFs / unreadable page counts skip chunking and always use a single pass.
-8. **Service user:** systemd units run as `marker` (not root).
-9. **Secrets:** rotate `auth.api_key` / LLM keys in server `config.json` and restart `marker-server-api` (UI needs no restart for key rotation — users re-enter the new key). Never put LLM keys in client requests.
+8. **Service user:** the systemd unit runs as `marker` (not root).
+9. **Secrets:** rotate `auth.api_key` / LLM keys in server `config.json` and restart `marker-server` (users re-enter the new key in the UI). Never put LLM keys in client requests.

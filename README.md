@@ -6,7 +6,7 @@ This package does **not** vendor `marker-pdf`, Torch, or Surya weights. You inst
 
 Version: see [`VERSION`](VERSION) (independent of the `marker-pdf` version).
 
-**API reference:** [`docs/API.md`](docs/API.md) (endpoints, job lifecycle, request fields, result schema). Live OpenAPI: `http://<host>:8001/docs`.
+**API reference:** [`docs/API.md`](docs/API.md) (endpoints, job lifecycle, request fields, result schema). Live OpenAPI: `http://<host>:8001/api/docs`.
 
 ---
 
@@ -37,14 +37,13 @@ marker-server/
   VERSION
   config.example.json
   README.md                 ← this file
-  bin/run-api.sh            ← starts API with Marker’s python + env from config
-  bin/run-ui.sh
+  bin/run-server.sh         ← starts API + UI with Marker’s python + env from config
   server/                   ← FastAPI app (no Marker weights)
+  server/static/            ← browser UI assets
   scripts/install.sh        → /opt/marker-server/<VERSION>/
   scripts/uninstall.sh      ← stop services; remove prefix (optional --all/--purge)
   systemd/
-    marker-server-api.service
-    marker-server-ui.service
+    marker-server.service
 ```
 
 Typical prefixes:
@@ -81,7 +80,7 @@ export MARKER_HOME=/opt/marker/2.2.0
 sudoedit /opt/marker-server/current/config.json   # mode 600
 
 # 4) Enable
-sudo systemctl enable --now marker-server-api.service marker-server-ui.service
+sudo systemctl enable --now marker-server.service
 ```
 
 Uninstall (leaves Marker itself alone):
@@ -98,9 +97,9 @@ Uninstall (leaves Marker itself alone):
 - Adds `video` / `render` for GPU nodes; adds `docker` only for vLLM (or `MARKER_DOCKER=1`) — docker membership is effectively root
 - Installs code as **root-owned**; only `uploads/` is writable by `marker`; `config.json` is `root:marker` mode `640`
 - Grants `marker` read access to `marker.home` via ACL + **default ACL** on directories (so later pip/GGUF files stay readable), and keeps only `cache/` + `hf/` mode `700` owned by `marker` (CLI remains usable by other local users)
-- Installs thin HTTP deps into **Marker’s venv** and a small local UI venv; systemd units use `User=marker`
+- Installs thin HTTP deps into **Marker’s venv** (and a small local tooling venv); systemd unit uses `User=marker`
 
-API: `http://127.0.0.1:8001` · UI: `http://127.0.0.1:8002` · OpenAPI: `/docs`
+UI + API: `http://127.0.0.1:8001` · OpenAPI: `/api/docs`
 
 ---
 
@@ -121,7 +120,7 @@ Path resolution order: `MARKER_SERVER_CONFIG` → `MARKER_CONFIG_FILE` → `<pre
 
 | Key | Meaning |
 |-----|---------|
-| `api_key` | When non-empty, API routes (except `/`, `/docs`, `/redoc`, `/openapi.json`) require `Authorization: Bearer <api_key>`. Override with `MARKER_SERVER_API_KEY`. Install generates a key on first install **and** on upgrade if missing/empty. The browser UI asks for this key (session by default; optional “Remember on this computer” uses `localStorage`) |
+| `api_key` | When non-empty, API routes (except `/`, UI assets, `/api/docs`, `/api/redoc`, `/api/openapi.json`) require `Authorization: Bearer <api_key>`. Override with `MARKER_SERVER_API_KEY`. Install generates a key on first install **and** on upgrade if missing/empty. The browser UI asks for this key (session by default; optional “Remember on this computer” uses `localStorage`) |
 
 ### `runtime`
 
@@ -129,13 +128,13 @@ Path resolution order: `MARKER_SERVER_CONFIG` → `MARKER_CONFIG_FILE` → `<pre
 |-----|---------|
 | `cuda_visible_devices` | One GPU index or UUID for Marker **and** Surya’s vLLM docker (`VLLM_GPUS`). Prefer a UUID (`nvidia-smi -L`) so the card stays fixed when device order changes. Use a single device — comma-separated lists are not reliable with Surya’s docker `--gpus` flag |
 | `torch_device` | Usually `cuda` |
-| `host` / `port` / `ui_port` | Bind addresses |
+| `host` / `port` | Bind address (UI and API share this port) |
 | `upload_dir` | Temp uploads; default `<prefix>/uploads` |
 | `max_upload_bytes` | Reject larger uploads (default 512 MiB); also enforce at the reverse proxy |
 | `job_ttl_seconds` | Drop finished jobs (including results) after this many seconds (default 3600); `DELETE` releases early |
 | `progress_stall_seconds` | Fail a job if no progress update arrives for this long (default **7200**), then **kill the conversion subprocess**, **stop Surya’s OCR server** (docker/PID from `~/.cache/datalab/surya/*_server.json`), and continue the queue. A 10-hour job is fine if progress keeps moving. `0` disables. Single-pass jobs only update at start/end, so this is effectively a per-pass limit — raise it for huge one-shot HTML converts |
 | `worker_ready_seconds` | How long to wait for the conversion worker to load models and report ready (default **1800**). The job-scheduler thread loads the worker at startup (jobs submitted during load stay queued) |
-| `allowed_input_dirs` | Allowlist for `POST /marker` paths. `[]` (default) disables path convert; `null` allows any path the service user can read |
+| `allowed_input_dirs` | Allowlist for `POST /api/v1/jobs/path`. `[]` (default) disables path convert; `null` allows any path the service user can read |
 
 ### `surya`
 
@@ -177,7 +176,7 @@ Clients may still send per-request `use_llm` / `llm_scope`. They cannot set the 
 | `table_aware_cuts` | `true` | Shift cuts out of table runs |
 | `table_repair` / `seam_polish` | `true` | Post-join fixes (seam polish needs LLM) |
 
-Restart `marker-server-api` after editing config.
+Restart `marker-server` after editing config.
 
 ---
 
@@ -188,10 +187,10 @@ Full reference: **[`docs/API.md`](docs/API.md)**.
 Summary:
 
 ```text
-POST /marker/upload  →  { job_id, status, progress: { done, total } }
-GET  /marker/jobs/{id}
-GET  /marker/jobs/{id}/result
-DELETE /marker/jobs/{id}
+POST /api/v1/jobs  →  { job_id, status, progress: { done, total } }
+GET  /api/v1/jobs/{id}
+GET  /api/v1/jobs/{id}/result
+DELETE /api/v1/jobs/{id}
 ```
 
 Jobs are FIFO (one conversion at a time). Progress is numeric `done` / `total` only.
@@ -200,12 +199,7 @@ Jobs are FIFO (one conversion at a time). Progress is numeric `done` / `total` o
 
 ## UI
 
-`marker-server-ui` proxies:
-
-- `POST /convert` → API `/marker/upload`
-- `GET /jobs/{id}` and `/jobs/{id}/result`
-
-The page polls progress and shows `done/total`. It does not expose LLM endpoint fields.
+The bundled browser UI is served from the same process at `/` (static assets under `server/static/`). It calls `/api/v1/…` on the same origin, polls progress, and shows `done/total`. It does not expose LLM endpoint fields.
 
 ---
 
@@ -241,7 +235,7 @@ Stock `marker_server` in the Marker venv is **not** this project; do not confuse
 
 ## Reverse proxy (optional)
 
-See [`apache/marker-proxy.conf.example`](apache/marker-proxy.conf.example) for a full httpd example (`/marker/` → UI, `/marker-api/` → API, long timeouts, fetch URL rewrite).
+See [`apache/marker-proxy.conf.example`](apache/marker-proxy.conf.example) for a full httpd example (`/marker/` → UI + API on `:8001`, long timeouts).
 
 ---
 
@@ -252,20 +246,19 @@ Run from a checkout (Marker already installed):
 ```bash
 cp config.example.json config.json
 # set marker.home, runtime.cuda_visible_devices, llm.* as needed
-./bin/run-api.sh
-./bin/run-ui.sh
+./bin/run-server.sh
 ```
 
 ---
 
 ## Security notes
 
-- systemd runs API and UI as **`marker`** (not root). Code under `/opt/marker-server/<ver>/` is root-owned; the service only writes `uploads/` and Marker `cache/`/`hf/`.
+- systemd runs as **`marker`** (not root). Code under `/opt/marker-server/<ver>/` is root-owned; the service only writes `uploads/` and Marker `cache/`/`hf/`.
 - **Docker ≈ root:** a **default install** (`surya.inference_backend` unset → vLLM) still adds `marker` to the `docker` group and prints a warning. That undoes much of the privilege drop. Choose deliberately: keep vLLM, or set `surya.inference_backend=llamacpp` / `MARKER_DOCKER=0` to skip docker.
-- **API key:** set `auth.api_key` (install generates one, including on upgrade if empty). Clients send `Authorization: Bearer <key>` only (no HTTP Basic). The browser UI prompts for that key, stores it in `sessionStorage` by default (or `localStorage` if “Remember” is checked; visible in DevTools), and forwards it on proxy calls. HTML previews use a sandboxed iframe so converted HTML cannot read the key. Empty key disables API auth (not recommended). Default bind is `127.0.0.1`. Off localhost, terminate **HTTPS** in front. (`auth.ui_password` from earlier builds is ignored and unused.)
+- **API key:** set `auth.api_key` (install generates one, including on upgrade if empty). Clients send `Authorization: Bearer <key>` only (no HTTP Basic). The browser UI prompts for that key, stores it in `sessionStorage` by default (or `localStorage` if “Remember” is checked; visible in DevTools), and attaches it to API calls. HTML previews use a sandboxed iframe so converted HTML cannot read the key. Empty key disables API auth (not recommended). Default bind is `127.0.0.1`. Off localhost, terminate **HTTPS** in front. (`auth.ui_password` from earlier builds is ignored and unused.)
 - Marker under `marker.home` stays readable for local CLI use; only `cache/` and `hf/` are mode `700` owned by `marker` (HF tokens). The service user gets ACL `rX` on the tree.
 - LLM credentials and `auth.api_key` live only in server `config.json` (`root:marker` mode `640`). Never commit that file; clients cannot supply the LLM endpoint or key.
-- Uploaded filenames are sanitized (basename only). Only files under `upload_dir` created by `/marker/upload` are deleted after a job; `POST /marker` never deletes its `filepath` and is disabled by default (`allowed_input_dirs: []`).
+- Uploaded filenames are sanitized (basename only). Only files under `upload_dir` created by `POST /api/v1/jobs` are deleted after a job; `POST /api/v1/jobs/path` never deletes its `filepath` and is disabled by default (`allowed_input_dirs: []`).
 - Uploads are capped by `max_upload_bytes` (and `LimitRequestBody` in the Apache example).
 - HTTP / reverse-proxy timeouts cover **upload and result transfer only**. Conversion jobs are async; a **progress stall** fails the job, kills the conversion worker, and stops Surya’s OCR server so the next job does not reuse a hung inference backend (models reload on the next job).
 

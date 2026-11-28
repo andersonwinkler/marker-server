@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch the Marker API using the vanilla Marker interpreter from config.json.
+# Launch marker-server (API + UI) using the vanilla Marker interpreter from config.json.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

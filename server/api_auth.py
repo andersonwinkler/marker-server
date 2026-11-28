@@ -11,13 +11,16 @@ from fastapi.responses import JSONResponse
 
 from config import api_key
 
-# Docs stay reachable so operators can open Swagger; OpenAPI calls still need
-# Authorize once a key is configured. Conversion and /version always require it.
+# UI assets and OpenAPI docs stay public; Authorize once a key is configured.
+# Conversion and /api/v1/version always require the key when one is set.
 _PUBLIC_PATHS = frozenset({
     '/',
-    '/docs',
-    '/redoc',
-    '/openapi.json'})
+    '/index.html',
+    '/style.css',
+    '/app.js',
+    '/api/docs',
+    '/api/redoc',
+    '/api/openapi.json'})
 
 _BEARER_RE = re.compile(r'^Bearer\s+(\S+)\s*$', re.IGNORECASE)
 
