@@ -2,8 +2,8 @@
 
 Instructions for autonomous agents: install this project and leave it in a
 **working, verified** state. Human docs: [`README.md`](README.md) and
-[`docs/API.md`](docs/API.md). Do not improvise around unknowns — the failure
-modes below are the ones that actually bite.
+[`docs/`](docs). Do not improvise around unknowns — the failure modes below
+are the ones that actually bite.
 
 ## 0. Ground rules
 
@@ -19,7 +19,7 @@ modes below are the ones that actually bite.
   separate UI service. Paths are `/` (UI) and `/api/…` (API).
 - Verify against the live server before claiming success. “The unit is
   active” is not “a working installation” — a working installation completes
-  a convert job end-to-end (§5).
+  a convert job end-to-end (§6).
 
 ## 1. Prerequisites
 
@@ -56,7 +56,7 @@ placeholder `marker.home`.
 
 ## 2. Packaged install (system service)
 
-From the repo checkout:
+Default path when the user wants a system service. From the repo checkout:
 
 ```bash
 export MARKER_HOME=/path/to/vanilla/marker   # required; absolute prefix
@@ -72,16 +72,37 @@ export MARKER_HOME=/path/to/vanilla/marker   # required; absolute prefix
 `install.sh` re-executes under `sudo`. It installs to
 `/opt/marker-server/<VERSION>/`, symlinks `/opt/marker-server/current`, writes
 `config.json` (`root:marker` mode `640`), installs thin HTTP deps into
-**Marker’s** venv, and drops `marker-server.service`. Enabling stays manual:
+**Marker’s** venv, and drops `marker-server.service`. Enabling stays manual.
+Details: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+Rollback: `./scripts/uninstall.sh` (`--all`, `--purge`). Leaves Marker under
+`marker.home` untouched. On upgrade, install also removes legacy
+`marker-server-api` / `marker-server-ui` units from older split installs.
+
+## 3. Dev checkout (no systemd)
+
+Only when the user wants a repo-local process instead of `/opt`:
 
 ```bash
-# Edit GPU / Surya / LLM before first start when the host needs non-defaults:
+cp config.example.json config.json
+# set marker.home (absolute), auth.api_key, runtime.*, llm.* as needed
+./bin/run-server.sh
+```
+
+Same §5–§6 checks against `runtime.host`:`runtime.port`. Do not install the
+systemd unit unless asked.
+
+## 4. Config / secrets
+
+Packaged: edit in place, then enable:
+
+```bash
 sudoedit /opt/marker-server/current/config.json
 sudo systemctl enable --now marker-server.service
 journalctl -u marker-server -n 50 --no-pager
 ```
 
-Important config keys after install (see `config.example.json` / README):
+Important keys (see `config.example.json` / [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)):
 
 | Key | Notes |
 |-----|--------|
@@ -92,23 +113,20 @@ Important config keys after install (see `config.example.json` / README):
 | `surya.inference_backend` | `null` → Surya auto (vLLM on NVIDIA); or `vllm` / `llamacpp` |
 | `llm.*` | Server-only; clients never send endpoint/key |
 
-Rollback: `./scripts/uninstall.sh` (`--all`, `--purge`). Leaves Marker under
-`marker.home` untouched. On upgrade, install also removes legacy
-`marker-server-api` / `marker-server-ui` units from older split installs.
-
-## 3. Read the API key (do not print it in reports)
+Read the API key (do not print it in reports):
 
 ```bash
-CONFIG=/opt/marker-server/current/config.json
+CONFIG=/opt/marker-server/current/config.json   # or ./config.json in a checkout
 KEY=$(sudo python3 -c "import json;print(json.load(open('$CONFIG'))['auth']['api_key'])")
 # use $KEY in curl -H "Authorization: Bearer $KEY" — never echo $KEY
 ```
 
+For a checkout without sudo, drop `sudo` and point at local `config.json`.
 Empty key ⇒ API is unauthenticated (not recommended). Install fills an empty
 key on first install and on upgrade when missing/empty (or when
 `MARKER_SERVER_API_KEY` is set).
 
-## 4. Start & verify boot
+## 5. Start & verify boot
 
 Against the default bind (adjust host/port from config if changed):
 
@@ -130,7 +148,7 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 UI must be the Marker drop-zone page (not the old short API index). Auth probe:
 unauthenticated `/api/v1/version` → `401` when a key is configured.
 
-## 5. End-to-end proof (required before claiming success)
+## 6. End-to-end proof (required before claiming success)
 
 Create a tiny PDF and drive one job through (first convert can take a long
 time while models load — wait; do not treat silence as failure until
@@ -174,10 +192,10 @@ blocks for RAG profiles). On `failed`, read `error` / journal and match against
 [`docs/API.md`](docs/API.md) — never conclude from a single early poll.
 
 API-surface-only variant (no GPU / models not loadable, e.g. CI): say so
-explicitly and verify only §4 — do not describe it as a working conversion
+explicitly and verify only §5 — do not describe it as a working conversion
 install.
 
-## 6. Failure modes you will actually hit
+## 7. Failure modes you will actually hit
 
 | Symptom | Cause / fix |
 |---|---|
@@ -191,19 +209,6 @@ install.
 | looking for `:8002` or `/marker-api/` | obsolete split UI/API layout — one port, paths under `/api/` |
 | `auth.ui_password` in old config | ignored; UI uses `auth.api_key` only |
 
-## 7. Checkout / dev run (no systemd)
-
-Only when the user wants a repo-local process instead of `/opt`:
-
-```bash
-cp config.example.json config.json
-# set marker.home (absolute), auth.api_key, runtime.*, llm.* as needed
-./bin/run-server.sh
-```
-
-Same §4–§5 checks against `runtime.host`:`runtime.port`. Do not install the
-systemd unit unless asked.
-
 ## 8. Optional reverse proxy
 
 If the user wants Apache/nginx in front, use
@@ -211,13 +216,14 @@ If the user wants Apache/nginx in front, use
 template: one location (e.g. `/marker/`) → `http://127.0.0.1:8001/`, long
 timeouts, `LimitRequestBody` aligned with `runtime.max_upload_bytes`. Do not
 add a second upstream for a UI port. After reload, re-check UI and
-`/…/api/v1/version` through the public prefix.
+`/…/api/v1/version` through the public prefix. See
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ## 9. Report
 
 Your final answer must state, with command outputs as evidence: Marker home +
 that `import marker` works on its venv Python, install prefix / unit state (or
-dev `run-server.sh`), §4 probe results (UI/docs/401/200/404), the job id and
+dev `run-server.sh`), §5 probe results (UI/docs/401/200/404), the job id and
 final status + that a result payload was fetched, anything you could **not**
 verify (GPU, LLM, OCR backend), and anything changed outside the repo
 (systemd units, users, `/opt`, reverse-proxy configs, intranet links).

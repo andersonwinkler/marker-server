@@ -132,9 +132,9 @@ def custom_openapi():
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'VERSION')
     try:
         with open(ver_path, encoding='utf-8') as fp:
-            version = fp.read().strip() or '0.2.0'
-    except OSError:
-        version = '0.2.0'
+            version = fp.read().strip() or '0.2.1'
+        except OSError:
+        version = '0.2.1'
     schema = get_openapi(
         title=app.title,
         version=version,

@@ -1,24 +1,18 @@
 # marker-server HTTP API
 
-Base URL (default): `http://127.0.0.1:8001`
+Base URL (default): `http://127.0.0.1:8001` — `runtime.host` / `runtime.port`
+(see [`CONFIGURATION.md`](CONFIGURATION.md)).
 
-Interactive OpenAPI: `GET /api/docs` · ReDoc: `GET /api/redoc` · Schema: `GET /api/openapi.json`
+Interactive OpenAPI: `GET /api/docs` · ReDoc: `GET /api/redoc` · Schema:
+`GET /api/openapi.json`.
 
-All conversion work is **asynchronous**: submit a job, poll progress, fetch the result. Jobs run **one at a time** (FIFO). Vision LLM URL/key/model are **server-only** (`config.json`); clients never send them.
+All conversion work is **asynchronous**: submit a job, poll progress, fetch
+the result. Jobs run **one at a time** (FIFO). Vision LLM URL/key/model are
+**server-only** (`config.json`); clients never send them. Pipeline semantics:
+[`PIPELINE.md`](PIPELINE.md). Deployment: [`DEPLOYMENT.md`](DEPLOYMENT.md).
 
-### Authentication
-
-When `auth.api_key` is set in `config.json` (or `MARKER_SERVER_API_KEY` is set), protect every route except `/`, `/index.html`, `/style.css`, `/app.js`, `/api/docs`, `/api/redoc`, and `/api/openapi.json`:
-
-```http
-Authorization: Bearer <auth.api_key>
-```
-
-Missing or wrong key → `401` with `WWW-Authenticate: Bearer`. In Swagger UI, use **Authorize**.
-
-The browser UI on the same origin (`:8001`) is a thin client for this API: the page is public, asks for `auth.api_key` when the API requires it, stores it in `sessionStorage` by default (optional “Remember on this computer” → `localStorage`), and sends `Authorization: Bearer <key>` on API calls. HTML result previews use `<iframe sandbox>` so document scripts cannot steal the key. Off localhost, terminate TLS in front of the port.
-
----
+If this file and the README disagree, the README wins; if either and the code
+disagree, the code wins.
 
 ## Overview
 
@@ -31,7 +25,7 @@ The browser UI on the same origin (`:8001`) is a thin client for this API: the p
 | `POST` | `/api/v1/jobs/path` | Convert a **server-local** path → start job |
 | `GET` | `/api/v1/jobs/{job_id}` | Job status + progress |
 | `GET` | `/api/v1/jobs/{job_id}/result` | Final payload |
-| `DELETE` | `/api/v1/jobs/{job_id}` | Cancel job |
+| `DELETE` | `/api/v1/jobs/{job_id}` | Cancel or release a job |
 
 Typical client flow:
 
@@ -45,17 +39,66 @@ GET /api/v1/jobs/{job_id}   (repeat until status is done|failed|cancelled)
 GET /api/v1/jobs/{job_id}/result
 ```
 
----
+## Authentication
 
-## `GET /api/v1/version`
+When `auth.api_key` is set in `config.json` (or `MARKER_SERVER_API_KEY` is
+set), protect every route except `/`, `/index.html`, `/style.css`, `/app.js`,
+`/api/docs`, `/api/redoc`, and `/api/openapi.json`:
 
-Returns install provenance. **Never** includes `openai_base_url` or `openai_api_key`.
+```http
+Authorization: Bearer <auth.api_key>
+```
 
-### Response `200`
+Missing or wrong key → `401` with `WWW-Authenticate: Bearer` and
+`{"detail":"Invalid or missing API key"}`. In Swagger UI, use **Authorize**.
+Empty / missing key disables API authentication (not recommended).
+
+The browser UI on the same origin (`:8001`) is a thin client for this API: the
+page is public, asks for `auth.api_key` when the API requires it, stores it in
+`sessionStorage` by default (optional “Remember on this computer” →
+`localStorage`), and sends `Authorization: Bearer <key>` on API calls. HTML
+result previews use `<iframe sandbox>` so document scripts cannot steal the
+key. Off localhost, terminate TLS in front of the port
+([`DEPLOYMENT.md`](DEPLOYMENT.md)).
+
+## Error responses
+
+There is **no** single app-wide `{code, message, detail}` envelope. Most
+errors use FastAPI’s default shape:
+
+```json
+{"detail": "…"}
+```
+
+| Situation | HTTP | Body shape |
+|-----------|------|------------|
+| Missing / wrong Bearer | `401` | `{"detail":"Invalid or missing API key"}` (+ `WWW-Authenticate: Bearer`) |
+| Bad request / unknown job / allowlist | `400` / `403` / `404` | `{"detail":"<string>"}` |
+| Upload over `max_upload_bytes` or bad `Content-Length` | `413` / `400` | `{"detail":"<string>"}` |
+| FastAPI request validation | `422` | `{"detail":[…]}` (standard FastAPI) |
+| `/result` while still running | `409` | `{"detail":{"message":"Job not finished", …job fields}}` |
+| `/result` after TTL / release | `410` | `{"detail":{"message":"Result expired", …job fields}}` |
+| `/result` after cancel | `409` | `{"detail":"Job was cancelled"}` |
+| `/result` after conversion failure | `500` | **Not** `detail` — `{ "success": false, "error": "…", "job_id", …status fields }` |
+
+Job failures also set the job object’s `error` string (see
+[Job object](#job-object)). Common stall / worker strings include
+`No progress for {n}s (runtime.progress_stall_seconds)`,
+`Timed out waiting for conversion worker ready (…)`, and
+`Unknown profile '…'; expected one of […]`.
+
+## Endpoints
+
+### `GET /api/v1/version`
+
+Returns install provenance. **Never** includes `openai_base_url` or
+`openai_api_key`.
+
+#### Response `200`
 
 ```json
 {
-  "marker_server_config": "/opt/marker-server/0.2.0/config.json",
+  "marker_server_config": "/opt/marker-server/0.2.1/config.json",
   "marker_home": "/opt/marker/2.2.0",
   "marker_python": "/opt/marker/2.2.0/venv/bin/python",
   "marker_home_error": null,
@@ -64,6 +107,9 @@ Returns install provenance. **Never** includes `openai_base_url` or `openai_api_
   "cuda_visible_devices": "0",
   "llm_enabled": false,
   "llm_model": null,
+  "progress_stall_seconds": 7200,
+  "worker_ready_seconds": 1800,
+  "job_ttl_seconds": 3600,
   "chunking": {
     "chunking": "auto",
     "chunk_threshold": 80,
@@ -84,59 +130,17 @@ Returns install provenance. **Never** includes `openai_base_url` or `openai_api_
 | `marker_home_error` | string\|null | Set if `marker.home` is missing/invalid |
 | `llm_enabled` | bool | From server config default |
 | `llm_model` | string\|null | Model id only when LLM is enabled |
+| `progress_stall_seconds` | int | From `runtime` |
+| `worker_ready_seconds` | int | From `runtime` |
+| `job_ttl_seconds` | int | From `runtime` (effective floor 60s on the job store) |
 | `chunking` | object | Server default chunking knobs |
 
----
+### `POST /api/v1/jobs`
 
-## Job object
+Multipart form upload. Starts a job and returns immediately with a
+[job object](#job-object).
 
-Returned by upload, status, and cancel.
-
-```json
-{
-  "job_id": "a1b2c3d4…",
-  "status": "running",
-  "created_at": "2026-11-22T19:00:00+00:00",
-  "started_at": "2026-11-22T19:00:01+00:00",
-  "finished_at": null,
-  "progress": { "done": 2, "total": 7 },
-  "stage": "chunk",
-  "error": null
-}
-```
-
-### `status`
-
-| Value | Meaning |
-|-------|---------|
-| `queued` | Waiting behind other jobs |
-| `running` | Worker is converting |
-| `done` | Result available at `/result` |
-| `failed` | See `error`; `/result` returns HTTP 500 JSON |
-| `cancelled` | Cancelled before or during run |
-
-### `progress`
-
-| Field | Type | Meaning |
-|-------|------|---------|
-| `done` | int | Completed units (usually chunks finished) |
-| `total` | int | Planned units (`0` until planning finishes) |
-
-Clients that want a percentage compute `done / total` themselves. There is no fraction field and no human-readable progress string.
-
-The server uses these updates for **stall detection**: if no progress callback arrives for `progress_stall_seconds`, the job is failed, the conversion worker is killed, and the Surya OCR server is stopped so the queue continues cleanly. Total job duration can exceed that as long as units keep completing.
-
-### `stage` (informational)
-
-Examples: `probe`, `plan`, `chunk`, `table_repair`, `seam_polish`, `stitch`, `convert`, `done`, `failed`, `cancelled`. Treat as optional telemetry; **`done`/`total` are authoritative for progress.**
-
----
-
-## `POST /api/v1/jobs`
-
-Multipart form upload. Starts a job and returns immediately with a job object.
-
-### Request
+#### Request
 
 `Content-Type: multipart/form-data`
 
@@ -173,9 +177,10 @@ Multipart form upload. Starts a job and returns immediately with a job object.
 | `image_delivery` | string | no | `inline_base64` | `inline_base64` \| `refs_only` \| `none` |
 | `filter_block_types` | string | no | — | CSV of block types to drop, e.g. `PageHeader,PageFooter` |
 
-Boolean form fields accept `true` / `false` / `1` / `0` / `yes` / `no` / `on` (case-insensitive).
+Boolean form fields accept `true` / `false` / `1` / `0` / `yes` / `no` / `on`
+(case-insensitive).
 
-### Not accepted (ignored / stripped)
+#### Not accepted (ignored / stripped)
 
 | Field | Reason |
 |-------|--------|
@@ -184,14 +189,15 @@ Boolean form fields accept `true` / `false` / `1` / `0` / `yes` / `no` / `on` (c
 | `openai_model` | Server config only |
 | `llm_service` | Server config only |
 
-### Response `200`
+#### Response `200`
 
-Job object (see above). `status` is typically `queued`.
+Job object. `status` is typically `queued`.
 
-### Example
+#### Example
 
 ```bash
 curl -sS \
+  -H "Authorization: Bearer $KEY" \
   -F 'file=@paper.pdf' \
   -F 'profile=clean' \
   -F 'mode=balanced' \
@@ -204,6 +210,7 @@ RAG example:
 
 ```bash
 curl -sS \
+  -H "Authorization: Bearer $KEY" \
   -F 'file=@book.pdf' \
   -F 'profile=rag' \
   -F 'block_text_format=plain' \
@@ -212,73 +219,73 @@ curl -sS \
   http://127.0.0.1:8001/api/v1/jobs
 ```
 
----
+Upload size is enforced via `Content-Length` (when present) and again while
+streaming to disk; oversize → `413` with
+`Upload exceeds max_upload_bytes (…)`.
 
-## `POST /api/v1/jobs/path`
+### `POST /api/v1/jobs/path`
 
-Same conversion options as upload, but as **JSON**. The file must already exist on the server.
+Same conversion options as upload, but as **JSON**. The file must already
+exist on the server. The path is **never** deleted after the job.
 
-### Request
+#### Request
 
 `Content-Type: application/json`
 
-Body: same fields as [CommonParams](#post-apiv1jobs) plus:
+Body: same option fields as upload plus:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `filepath` | string | **yes** | Absolute path readable by the API process |
 | `filename` | string | no | Display/provenance name |
 
-### Response `200`
+#### Response `200`
 
 Job object.
 
-### Errors
+#### Errors
 
 | HTTP | When |
 |------|------|
 | `400` | Missing `filepath` or file not found |
-| `403` | `filepath` not under `runtime.allowed_input_dirs` (empty list disables this endpoint) |
+| `403` | `filepath` not under `runtime.allowed_input_dirs` (`[]` disables this endpoint; `null` allows any readable path) |
 
-### Example
+#### Example
 
 ```bash
 # Requires runtime.allowed_input_dirs to include /data/inbox (default is []).
 curl -sS http://127.0.0.1:8001/api/v1/jobs/path \
+  -H "Authorization: Bearer $KEY" \
   -H 'Content-Type: application/json' \
   -d '{"filepath":"/data/inbox/doc.pdf","profile":"dual","use_llm":true,"llm_scope":"tables_equations"}'
 ```
 
----
+### `GET /api/v1/jobs/{job_id}`
 
-## `GET /api/v1/jobs/{job_id}`
+#### Response `200`
 
-### Response `200`
+[Job object](#job-object) with current `status`, `progress`, `stage`.
 
-Job object with current `status`, `progress`, `stage`.
-
-### Errors
+#### Errors
 
 | HTTP | When |
 |------|------|
-| `404` | Unknown `job_id` |
+| `404` | Unknown `job_id` (`{"detail":"Unknown job_id"}`) |
 
-### Example
+#### Example
 
 ```bash
-curl -sS http://127.0.0.1:8001/api/v1/jobs/$ID
+curl -sS -H "Authorization: Bearer $KEY" http://127.0.0.1:8001/api/v1/jobs/$ID
 # {"job_id":"…","status":"running","progress":{"done":2,"total":7},…}
 ```
 
----
+### `GET /api/v1/jobs/{job_id}/result`
 
-## `GET /api/v1/jobs/{job_id}/result`
+#### Response `200`
 
-### Response `200`
+[Result payload](#result-payload) plus `job_id`.
 
-Conversion result (see [Result payload](#result-payload)) plus `job_id`.
-
-### Errors
+#### Errors
 
 | HTTP | Body | When |
 |------|------|------|
@@ -288,33 +295,87 @@ Conversion result (see [Result payload](#result-payload)) plus `job_id`.
 | `410` | `{ "detail": { "message": "Result expired", …job } }` | Job TTL elapsed (or result was released) |
 | `500` | `{ "success": false, "error": "…", …job }` | Conversion failed |
 
-Finished jobs (including the result payload) stay in memory until `runtime.job_ttl_seconds` (default 3600) or until `DELETE /api/v1/jobs/{id}`. `/result` is safe to retry after a dropped connection.
+Finished jobs (including the result payload) stay in memory until
+`runtime.job_ttl_seconds` (default 3600; store floors to ≥ 60) or until
+`DELETE /api/v1/jobs/{id}`. `/result` is safe to retry after a dropped
+connection.
 
----
-
-## `DELETE /api/v1/jobs/{job_id}`
+### `DELETE /api/v1/jobs/{job_id}`
 
 Cancel an active job, or release a finished one early (free memory).
 
 - If `queued`: removed from queue → `cancelled` immediately
-- If `running`: the conversion subprocess is **terminated**, so cancel/stall unblocks the queue even when Marker is hung mid-pass (models reload on the next job).
-- If `done` / `failed` / `cancelled`: job (and result) are dropped from memory immediately
+- If `running`: the conversion subprocess is **terminated**, so cancel/stall
+  unblocks the queue even when Marker is hung mid-pass (models reload on the
+  next job)
+- If `done` / `failed` / `cancelled`: job (and result) are dropped from memory
+  immediately
 
-### Response `200`
+#### Response `200`
 
 Updated job object (for a purged finished job, this is a final snapshot).
 
-### Errors
+#### Errors
 
 | HTTP | When |
 |------|------|
 | `404` | Unknown `job_id` |
 
----
+## Shared schemas
 
-## Profiles
+### Job object
 
-`profile` sets delivery defaults. Explicit `include_*` / `paginate_output` / `output_format` override the profile.
+Returned by upload, path submit, status, and cancel.
+
+```json
+{
+  "job_id": "a1b2c3d4…",
+  "status": "running",
+  "created_at": "2026-11-22T19:00:00+00:00",
+  "started_at": "2026-11-22T19:00:01+00:00",
+  "finished_at": null,
+  "progress": { "done": 2, "total": 7 },
+  "stage": "chunk",
+  "error": null
+}
+```
+
+#### `status`
+
+| Value | Meaning |
+|-------|---------|
+| `queued` | Waiting behind other jobs |
+| `running` | Worker is converting |
+| `done` | Result available at `/result` |
+| `failed` | See `error`; `/result` returns HTTP 500 JSON |
+| `cancelled` | Cancelled before or during run |
+
+#### `progress`
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `done` | int | Completed units (chunks finished, or Marker passes) |
+| `total` | int | Planned units (`0` until planning finishes) |
+
+Clients that want a percentage compute `done / total` themselves. There is no
+fraction field and no human-readable progress string.
+
+The server uses these updates for **stall detection**: if no progress callback
+arrives for `progress_stall_seconds`, the job is failed, the conversion worker
+is killed, and the Surya OCR server is stopped so the queue continues cleanly.
+Total job duration can exceed that as long as units keep completing. Details:
+[`PIPELINE.md`](PIPELINE.md).
+
+#### `stage` (informational)
+
+Examples: `running`, `probe`, `plan`, `chunk`, `table_repair`, `seam_polish`,
+`stitch`, `convert`, `done`, `failed`, `cancelled`. Treat as optional
+telemetry; **`done`/`total` are authoritative for progress.**
+
+### Profiles
+
+`profile` sets delivery defaults. Explicit `include_*` / `paginate_output` /
+`output_format` override the profile.
 
 | Profile | `markdown` | `html` | `blocks` | Notes |
 |---------|------------|--------|----------|-------|
@@ -325,9 +386,7 @@ Updated job object (for a purged finished job, this is a final snapshot).
 | `html` | — | yes | — | HTML document (any HTML request forces single-pass; no page-block chunking) |
 | `dual` | yes | — | yes | Markdown + blocks (**two** Marker passes today) |
 
----
-
-## Result payload
+### Result payload
 
 ```json
 {
@@ -345,8 +404,8 @@ Updated job object (for a purged finished job, this is a final snapshot).
       "text": "…",
       "html": "<p>…</p>",
       "page": 0,
-      "bbox": [x0, y0, x1, y1],
-      "polygon": [[x, y], …],
+      "bbox": [0, 0, 1, 1],
+      "polygon": [[0, 0], [1, 0], [1, 1], [0, 1]],
       "section_hierarchy": { "1": "…" },
       "images": []
     }
@@ -374,7 +433,7 @@ Updated job object (for a purged finished job, this is a final snapshot).
 }
 ```
 
-### Field rules
+#### Field rules
 
 | Field | Present when |
 |-------|----------------|
@@ -386,7 +445,7 @@ Updated job object (for a purged finished job, this is a final snapshot).
 | `chunking` | Always; `enabled: false` for single-pass jobs |
 | `llm_model` | Non-null only if this job used the vision LLM |
 
-### Block object
+#### Block object
 
 | Field | Type | Notes |
 |-------|------|-------|
@@ -400,25 +459,25 @@ Updated job object (for a purged finished job, this is a final snapshot).
 | `section_hierarchy` | object\|null | Heading ancestry |
 | `images` | string[] | Image ids referenced by the block |
 
----
-
 ## Full client recipe
 
 ```bash
 BASE=http://127.0.0.1:8001
+KEY=…   # from config.json auth.api_key — do not commit
 
-JOB=$(curl -sS -F 'file=@doc.pdf' -F 'profile=clean' "$BASE/api/v1/jobs")
+JOB=$(curl -sS -H "Authorization: Bearer $KEY" \
+  -F 'file=@doc.pdf' -F 'profile=clean' "$BASE/api/v1/jobs")
 ID=$(printf '%s' "$JOB" | python3 -c 'import sys,json; print(json.load(sys.stdin)["job_id"])')
 
 while true; do
-  ST=$(curl -sS "$BASE/api/v1/jobs/$ID")
+  ST=$(curl -sS -H "Authorization: Bearer $KEY" "$BASE/api/v1/jobs/$ID")
   echo "$ST"
   STATUS=$(printf '%s' "$ST" | python3 -c 'import sys,json; print(json.load(sys.stdin)["status"])')
   case "$STATUS" in done|failed|cancelled) break ;; esac
   sleep 2
 done
 
-curl -sS "$BASE/api/v1/jobs/$ID/result" -o result.json
+curl -sS -H "Authorization: Bearer $KEY" "$BASE/api/v1/jobs/$ID/result" -o result.json
 ```
 
 Python sketch:
@@ -428,38 +487,61 @@ import time
 import requests
 
 base = 'http://127.0.0.1:8001'
+headers = {'Authorization': f'Bearer {key}'}
 with open('doc.pdf', 'rb') as fp:
     r = requests.post(
         f'{base}/api/v1/jobs',
+        headers=headers,
         files={'file': fp},
         data={'profile': 'rag', 'image_delivery': 'none'})
 r.raise_for_status()
 job_id = r.json()['job_id']
 
 while True:
-    st = requests.get(f'{base}/api/v1/jobs/{job_id}').json()
+    st = requests.get(f'{base}/api/v1/jobs/{job_id}', headers=headers).json()
     done, total = st['progress']['done'], st['progress']['total']
     print(st['status'], f'{done}/{total}')
     if st['status'] in ('done', 'failed', 'cancelled'):
         break
     time.sleep(2)
 
-result = requests.get(f'{base}/api/v1/jobs/{job_id}/result')
+result = requests.get(f'{base}/api/v1/jobs/{job_id}/result', headers=headers)
 result.raise_for_status()
 data = result.json()
 blocks = data.get('blocks') or []
 ```
 
----
-
 ## Notes for integrators
 
-1. **Auth:** send `Authorization: Bearer <auth.api_key>` when a key is configured. Keep the service on localhost and/or protect it at the reverse proxy as well.
-2. **Timeouts:** conversion jobs have **no absolute wall-clock limit**. They fail if no progress update arrives for `runtime.progress_stall_seconds` (default 7200); the conversion **subprocess is killed** and Surya’s detached OCR server is stopped (so the next worker does not reuse a hung vLLM/llama-server). Marker models reload on the next job. HTTP timeouts on clients/proxies should cover upload/result transfer and status polls only — not total conversion time. Single-pass jobs only emit progress at start/end, so the stall timer is effectively a per-pass limit — raise it for very long one-shot converts. Worker model-load wait is `runtime.worker_ready_seconds` (default 1800); the scheduler thread loads models at startup, and jobs submitted during load stay queued (no parallel warm-start reader).
-3. **Concurrency:** submitting many jobs is fine; they queue. Only one runs. Don’t also run Marker CLI on the same GPU during a heavy job.
-4. **Chunking + `page_range`:** a non-empty `page_range` turns off auto page-block splitting for that request. Any request that includes HTML (`profile=html` or `include_html=true`) always uses a single Marker pass (no HTML stitcher).
-5. **Dual / mixed deliveries:** `profile=dual` (or any request that asks for both markdown and blocks) currently runs Marker once per output format. Expect roughly 2× GPU time until a single-build multi-render path lands.
-6. **`POST /api/v1/jobs/path`:** converts a server-local path and **never** deletes it. Default `allowed_input_dirs: []` disables path convert (upload only). Set dirs or `null` (any readable path) to enable. Only uploads under `upload_dir` are removed after the job.
-7. **Upload size:** capped by `runtime.max_upload_bytes` (default 512 MiB); also set `LimitRequestBody` on the reverse proxy. Non-PDFs / unreadable page counts skip chunking and always use a single pass.
+1. **Auth:** send `Authorization: Bearer <auth.api_key>` when a key is
+   configured. Keep the service on localhost and/or protect it at the reverse
+   proxy as well.
+2. **Timeouts:** conversion jobs have **no absolute wall-clock limit**. They
+   fail if no progress update arrives for `runtime.progress_stall_seconds`
+   (default 7200); the conversion **subprocess is killed** and Surya’s
+   detached OCR server is stopped. Marker models reload on the next job. HTTP
+   timeouts on clients/proxies should cover upload/result transfer and status
+   polls only — not total conversion time. Single-pass jobs only emit progress
+   at start/end, so the stall timer is effectively a per-pass limit. Worker
+   model-load wait is `runtime.worker_ready_seconds` (default 1800); jobs
+   submitted during load stay queued.
+3. **Concurrency:** submitting many jobs is fine; they queue. Only one runs.
+   Don’t also run Marker CLI on the same GPU during a heavy job.
+4. **Chunking + `page_range`:** a non-empty `page_range` turns off auto
+   page-block splitting for that request. Any request that includes HTML
+   (`profile=html` or `include_html=true`) always uses a single Marker pass
+   (no HTML stitcher). See [`PIPELINE.md`](PIPELINE.md).
+5. **Dual / mixed deliveries:** `profile=dual` (or any request that asks for
+   both markdown and blocks) currently runs Marker once per output format.
+   Expect roughly 2× GPU time until a single-build multi-render path lands.
+6. **`POST /api/v1/jobs/path`:** converts a server-local path and **never**
+   deletes it. Default `allowed_input_dirs: []` disables path convert (upload
+   only). Set dirs or `null` (any readable path) to enable. Only uploads under
+   `upload_dir` are removed after the job.
+7. **Upload size:** capped by `runtime.max_upload_bytes` (default 512 MiB);
+   also set `LimitRequestBody` on the reverse proxy. Non-PDFs / unreadable
+   page counts skip chunking and always use a single pass.
 8. **Service user:** the systemd unit runs as `marker` (not root).
-9. **Secrets:** rotate `auth.api_key` / LLM keys in server `config.json` and restart `marker-server` (users re-enter the new key in the UI). Never put LLM keys in client requests.
+9. **Secrets:** rotate `auth.api_key` / LLM keys in server `config.json` and
+   restart `marker-server` (users re-enter the new key in the UI). Never put
+   LLM keys in client requests.

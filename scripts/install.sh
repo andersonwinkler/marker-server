@@ -222,7 +222,7 @@ UNIT_DIR=/etc/systemd/system
 systemctl stop marker-server-api.service marker-server-ui.service 2>/dev/null || true
 systemctl disable marker-server-api.service marker-server-ui.service 2>/dev/null || true
 rm -f "$UNIT_DIR/marker-server-api.service" "$UNIT_DIR/marker-server-ui.service"
-sed -e "s|/opt/marker-server/0.2.0|$PREFIX|g" \
+sed -e "s|/opt/marker-server/0.2.1|$PREFIX|g" \
     -e "s|^User=marker$|User=$MARKER_USER|" \
     -e "s|^Group=marker$|Group=$MARKER_USER|" \
     -e "s|/var/lib/marker-server|$MARKER_STATE_DIR|g" \
