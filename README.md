@@ -1,11 +1,14 @@
 # marker-server
 
 Jobs API and browser UI for [Marker](https://github.com/datalab-to/marker) /
-Surya.
+Surya, with an optional fast path via [Tesseract](https://github.com/tesseract-ocr/tesseract).
 
-This package does **not** vendor `marker-pdf`, Torch, or Surya weights. You
-install vanilla Marker somewhere else, then point `config.json` → `marker.home`
-at that tree. The API process runs with that install’s Python.
+This package does **not** vendor `marker-pdf`, Torch, Surya weights, or
+Tesseract. You install vanilla Marker somewhere else and point `config.json`
+→ `marker.home` at that tree (Marker engine), and/or enable the Tesseract
+engine against a distro-installed `tesseract` binary. Either engine can be
+served alone; each has its own job queue, so a long Marker job never delays
+a Tesseract job.
 
 Version: see [`VERSION`](VERSION) (independent of the `marker-pdf` version).
 Live OpenAPI: `http://<host>:8001/api/docs`.
@@ -70,7 +73,8 @@ Typical prefixes:
 
 | Requirement | Why |
 |---|---|
-| Vanilla **Marker** installed and importable (e.g. `/opt/marker/2.2.0/venv/bin/python` with `marker-pdf`) | Conversion engine; set via `marker.home` / `MARKER_HOME` |
+| Vanilla **Marker** installed and importable (e.g. `/opt/marker/2.2.0/venv/bin/python` with `marker-pdf`) | Marker engine; set via `marker.home` / `MARKER_HOME`. Not needed for tesseract-only installs (`engines.marker=false`) |
+| **Tesseract** + **poppler-utils** (optional, e.g. `apt install tesseract-ocr poppler-utils`) | Fast OCR engine; enable with `engines.tesseract=true`. CPU-only; language packs (`tesseract-ocr-<code>`) appear in the picker after a server restart (the installed list is cached per process) |
 | **NVIDIA GPU + driver** (recommended) | GPU OCR |
 | **Docker** + NVIDIA Container Toolkit | Only if Surya stays on the default **vLLM** path. Not needed for `surya.inference_backend=llamacpp` |
 | OpenAI-compatible vision endpoint (optional) | Marker `use_llm` (tables/equations / seam polish); default off |
@@ -164,6 +168,13 @@ conversion at a time). Progress is numeric `done` / `total` only.
 Bundled browser UI at `/` (assets under `server/static/`). Same origin,
 polls `/api/v1/…`, shows `done/total`. Does not expose LLM endpoint fields.
 Prompts for the API key when auth is enabled.
+
+Engine dropdown: **Tesseract** (fast) or **Marker** (high quality; default).
+Tesseract shows a searchable multi-select language picker (from the
+installed languages, up to `tesseract.max_langs`) and an OCR-engine-mode
+choice; Marker shows the full option set. Upload, progress, and download
+flow are identical for both engines. Engines shown follow the server
+`engines` config.
 
 ## Behavior notes
 

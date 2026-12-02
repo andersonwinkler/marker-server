@@ -12,9 +12,13 @@ if [[ ! -f "$CONFIG" ]]; then
   exit 1
 fi
 
-# Prefer python3.12, then python3 (stdlib-only probe via config.py).
+# Prefer the packaged tooling venv (has the thin HTTP deps and works for
+# tesseract-only installs), then python3.12, then python3 (stdlib-only
+# probe via config.py).
 if [[ -n "${PYTHON_BIN:-}" ]]; then
   PROBE_PY="$PYTHON_BIN"
+elif [[ -x "$ROOT/venv/bin/python" ]]; then
+  PROBE_PY="$ROOT/venv/bin/python"
 elif command -v python3.12 >/dev/null 2>&1; then
   PROBE_PY=python3.12
 else
@@ -26,22 +30,33 @@ eval "$(
   cd "$ROOT/server"
   MARKER_SERVER_CONFIG="$CONFIG" "$PROBE_PY" <<'PY'
 import os, shlex, sys
-from config import marker_python, runtime_settings, surya_env_from_config
+from config import (
+    engine_enabled, load_config, marker_python, runtime_settings,
+    surya_env_from_config)
 
-try:
-    env = surya_env_from_config()
-except RuntimeError as exc:
-    sys.stderr.write(str(exc) + '\n')
-    sys.exit(2)
-rt = runtime_settings()
-py = marker_python()
-if not os.path.isfile(py):
-    sys.stderr.write(f'Marker python not found: {py}\n')
-    sys.exit(2)
+cfg = load_config()
+marker_on = engine_enabled(cfg, 'marker')
+if marker_on:
+    # Marker models + Surya backends need Marker's interpreter and env.
+    try:
+        env = surya_env_from_config()
+    except RuntimeError as exc:
+        sys.stderr.write(str(exc) + '\n')
+        sys.exit(2)
+    py = marker_python()
+    if not os.path.isfile(py):
+        sys.stderr.write(f'Marker python not found: {py}\n')
+        sys.exit(2)
+else:
+    # Tesseract-only deployment: run on this interpreter (stdlib + thin
+    # HTTP deps only).
+    env = {}
+    py = sys.executable
 env['MARKER_SERVER_CONFIG'] = os.environ.get('MARKER_SERVER_CONFIG', '')
 for k, v in env.items():
     print(f'export {k}={shlex.quote(str(v))}')
 print(f'MARKER_PY={shlex.quote(py)}')
+rt = runtime_settings()
 print(f'API_HOST={shlex.quote(str(rt["host"]))}')
 print(f'API_PORT={shlex.quote(str(int(rt["port"])))}')
 PY

@@ -61,12 +61,160 @@ def load_config():
         data = json.load(fp)
     if not isinstance(data, dict):
         raise ValueError(f'Config root must be an object: {path}')
+
+    # Apply engine validation (D5: no subprocess, D6: backward compatible)
+    # Only validate if 'engines' key exists (not legacy 0.2.x config)
+    if 'engines' in data:
+        _validate_engines(data)
+
     return data
 
 
+def engine_enabled(config, name):
+    '''Check if engine is enabled by name.
+
+    D5: Engine availability comes from CONFIG only. Never autodetect or shell-probe.
+    Legacy 0.2.x configs (no engines key) have marker=true, tesseract=false by default.
+    '''
+    engines = _section_in(config, 'engines', {})
+
+    # D6: Legacy configs (no engines key) have marker=true, tesseract=false
+    if not engines:
+        return name == 'marker'
+
+    enabled = engines.get(name, False)
+    if not isinstance(enabled, bool):
+        raise ConfigError(
+            f'engine "{name}" value must be a boolean (got {type(enabled).__name__})')
+    return enabled
+
+
+def tesseract_defaults():
+    '''Return tesseract settings with defaults applied.
+
+    D6: Defaults exactly as specified. Applies when config partially sets tesseract.
+    '''
+    defaults = {
+        'binary': '/usr/bin/tesseract',
+        'pdftoppm_binary': '/usr/bin/pdftoppm',
+        'tessdata_dir': None,
+        'default_langs': 'eng',
+        'max_langs': 5,
+        'default_dpi': 300,
+        'max_dpi': 600,
+        'timeout_seconds': 600
+    }
+    return defaults
+
+
+def _apply_tesseract_defaults(config):
+    '''Merge tesseract defaults into config dict.
+
+    D6: Fills missing fields with defaults. No filesystem checks (D5).
+    '''
+    tesseract = config.get('tesseract') or {}
+    if isinstance(tesseract, dict):
+        merged = tesseract_defaults()
+        for key, value in tesseract.items():
+            merged[key] = value
+        return merged
+    return tesseract_defaults()
+
+
+def _validate_engines(config):
+    '''Validate engine configuration and apply gating rules.
+
+    Raises:
+        ConfigError: On validation failures (gating rules 1-4).
+    '''
+    engines = config.get('engines', {})
+    if not isinstance(engines, dict):
+        raise ConfigError(
+            'engines section must be an object, not '
+            f'{type(engines).__name__}')
+
+    # Gating rule 4: engine values must be booleans
+    for name, value in engines.items():
+        if not isinstance(value, bool):
+            raise ConfigError(
+                f'engine "{name}" value must be a boolean (got {type(value).__name__})')
+
+    # Gating rule 4: unknown engine names are typos, fail loud
+    # Check this early before processing enabled engines
+    valid_engines = {'marker', 'tesseract'}
+    for name in engines:
+        if name not in valid_engines:
+            raise ConfigError(f'unknown engine name: {name}')
+
+    # Gating rule 1: enabled engines = keys mapped true
+    enabled_engines = [name for name, value in engines.items()
+                       if isinstance(value, bool) and value]
+
+    if not enabled_engines:
+        # Gating rule 1: If empty => error naming both engine names
+        # Note: We only raise if engines key is present (not legacy)
+        # but the gating rule says "If empty => error naming both engine names"
+        raise ConfigError(
+            f'no engine enabled (engines: {list(engines.keys())})')
+
+    # Gating rule 2: marker.enabled true + marker.home missing/empty
+    if 'marker' in enabled_engines:
+        marker = _section_in(config, 'marker') or {}
+        if not marker.get('home'):
+            raise IncompleteConfig(
+                'marker.home is required when marker engine is enabled')
+
+    # Gating rule 3: tesseract.enabled true => validate binary paths
+    if 'tesseract' in enabled_engines:
+        tesseract = _apply_tesseract_defaults(config)
+        binary = tesseract.get('binary')
+        pdftoppm_binary = tesseract.get('pdftoppm_binary')
+        tessdata_dir = tesseract.get('tessdata_dir')
+
+        if not binary or not isinstance(binary, str) or not binary.startswith('/'):
+            raise ConfigError(
+                'tesseract.binary must be a non-empty absolute path')
+
+        if not pdftoppm_binary or not isinstance(pdftoppm_binary, str) or not pdftoppm_binary.startswith('/'):
+            raise ConfigError(
+                'tesseract.pdftoppm_binary must be a non-empty absolute path')
+
+        if tessdata_dir is not None:
+            if not isinstance(tessdata_dir, str):
+                raise ConfigError(
+                    'tesseract.tessdata_dir must be null or a string (absolute path)')
+            if not tessdata_dir.startswith('/'):
+                raise ConfigError(
+                    'tesseract.tessdata_dir must be null or an absolute path')
+
+    # Validate DPI settings
+    tesseract = _apply_tesseract_defaults(config)
+    default_dpi = tesseract.get('default_dpi')
+    max_dpi = tesseract.get('max_dpi')
+    if default_dpi is not None and max_dpi is not None:
+        if not isinstance(default_dpi, int) or not isinstance(max_dpi, int):
+            raise ConfigError(
+                'tesseract.default_dpi and tesseract.max_dpi must be integers')
+        if max_dpi < default_dpi:
+            raise ConfigError(
+                f'tesseract.max_dpi ({max_dpi}) must be >= tesseract.default_dpi ({default_dpi})')
+
+
+def _section_in(config, name, default=None):
+    '''Get a named config section with optional default (does NOT call load_config).
+
+    Used by validation code to avoid recursion.
+    '''
+    section = config.get(name)
+    return section if isinstance(section, dict) else default or {}
+
+
 def _section(name):
-    section = load_config().get(name)
-    return section if isinstance(section, dict) else {}
+    '''Get a named config section (calls load_config internally).
+
+    Legacy helper for existing public accessors.
+    '''
+    return _section_in(load_config(), name)
 
 
 def marker_home():
@@ -305,3 +453,36 @@ def api_key():
 
 def upload_dir():
     return runtime_settings()['upload_dir']
+
+
+# Tesseract accessors for later units
+def tesseract_binary(config):
+    return _apply_tesseract_defaults(config).get('binary')
+
+
+def tesseract_pdftoppm_binary(config):
+    return _apply_tesseract_defaults(config).get('pdftoppm_binary')
+
+
+def tesseract_tessdata_dir(config):
+    return _apply_tesseract_defaults(config).get('tessdata_dir')
+
+
+def tesseract_default_langs(config):
+    return _apply_tesseract_defaults(config).get('default_langs')
+
+
+def tesseract_max_langs(config):
+    return _apply_tesseract_defaults(config).get('max_langs')
+
+
+def tesseract_default_dpi(config):
+    return _apply_tesseract_defaults(config).get('default_dpi')
+
+
+def tesseract_max_dpi(config):
+    return _apply_tesseract_defaults(config).get('max_dpi')
+
+
+def tesseract_timeout_seconds(config):
+    return _apply_tesseract_defaults(config).get('timeout_seconds')

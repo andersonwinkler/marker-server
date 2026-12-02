@@ -61,6 +61,7 @@ function showApp() {
   gate.classList.remove("active");
   app.classList.add("active");
   keystatus.textContent = "";
+  initEngines();
 }
 async function probe(headers) {
   return fetch(API_BASE + "/version", { headers: headers || {} });
@@ -137,7 +138,7 @@ document.getElementById("clearkey").addEventListener("click", () => {
 
 document.getElementById("pick").addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", () => {
-  filename.textContent = fileInput.files[0] ? fileInput.files[0].name : "PDF, image, Word, PowerPoint, Excel, HTML, or EPUB";
+  filename.textContent = fileInput.files[0] ? fileInput.files[0].name : fileHint();
   drop.classList.toggle("has-file", !!fileInput.files[0]);
 });
 ["dragover", "dragenter"].forEach(ev => drop.addEventListener(ev, e => {
@@ -277,14 +278,26 @@ form.addEventListener("submit", async e => {
   }
   const body = new FormData();
   body.append("file", file);
-  body.append("profile", form.profile.value);
-  body.append("mode", form.mode.value);
-  body.append("chunking", form.chunking.value);
-  body.append("force_ocr", form.force_ocr.checked ? "true" : "false");
-  body.append("use_llm", form.use_llm.checked ? "true" : "false");
-  body.append("extract_images", form.text_only.checked ? "false" : "true");
-  if (form.text_only.checked) body.append("image_delivery", "none");
-  if (form.page_range.value.trim()) body.append("page_range", form.page_range.value.trim());
+  const engine = document.getElementById("engine").value;
+  body.append("engine", engine);
+  if (engine === "tesseract") {
+    // Tesseract hides the Marker option set; send only what it supports.
+    const tessProfile = document.getElementById("tess-profile").value;
+    body.append("profile", ["clean", "paginated"].includes(tessProfile) ? tessProfile : "clean");
+    const langs = Array.from(
+      document.querySelectorAll("#langlist input:checked")).map(b => b.value);
+    if (langs.length) body.append("langs", langs.join("+"));
+    body.append("oem", document.getElementById("oem").value);
+  } else {
+    body.append("profile", form.profile.value);
+    body.append("mode", form.mode.value);
+    body.append("chunking", form.chunking.value);
+    body.append("force_ocr", form.force_ocr.checked ? "true" : "false");
+    body.append("use_llm", form.use_llm.checked ? "true" : "false");
+    body.append("extract_images", form.text_only.checked ? "false" : "true");
+    if (form.text_only.checked) body.append("image_delivery", "none");
+    if (form.page_range.value.trim()) body.append("page_range", form.page_range.value.trim());
+  }
   go.disabled = true;
   result.style.display = "none";
   status.className = "";
@@ -362,6 +375,115 @@ document.getElementById("savezip").addEventListener("click", () => {
     files.push({ name, data: b64bytes(b64) });
   }
   downloadBlob(stem(last.name) + ".zip", zipStored(files));
+});
+
+// ---- Engine selector (Tesseract fast path / Marker) ----
+const MARKER_FILE_HINT = "PDF, image, Word, PowerPoint, Excel, HTML, or EPUB";
+const TESS_FILE_HINT = "PDF or image (PNG, JPEG, TIFF, BMP, GIF, WebP)";
+const MARKER_ACCEPT = fileInput.getAttribute("accept");
+const TESS_ACCEPT = ".pdf,.png,.jpg,.jpeg,.gif,.webp,.tif,.tiff,.bmp,application/pdf";
+const TESS_EXT = /\.(pdf|png|jpe?g|gif|webp|tiff?|bmp)$/i;
+const engineSelect = document.getElementById("engine");
+const markerOptions = document.getElementById("marker-options");
+const tesseractOptions = document.getElementById("tesseract-options");
+const langList = document.getElementById("langlist");
+const langFilter = document.getElementById("langfilter");
+const langNote = document.getElementById("lang-note");
+let enginesInfo = null;
+let langsLoaded = false;
+let maxLangs = 5;
+
+function fileHint() {
+  return engineSelect.value === "tesseract" ? TESS_FILE_HINT : MARKER_FILE_HINT;
+}
+
+function applyEngineVisibility() {
+  const isTess = engineSelect.value === "tesseract";
+  markerOptions.hidden = isTess;
+  tesseractOptions.hidden = !isTess;
+  fileInput.setAttribute("accept", isTess ? TESS_ACCEPT : MARKER_ACCEPT);
+  if (isTess && fileInput.files[0] && !TESS_EXT.test(fileInput.files[0].name)) {
+    fileInput.value = "";
+    drop.classList.remove("has-file");
+  }
+  if (!fileInput.files[0]) filename.textContent = fileHint();
+}
+
+function enforceLangCap() {
+  const boxes = Array.from(langList.querySelectorAll('input[type="checkbox"]'));
+  const checked = boxes.filter(b => b.checked).length;
+  boxes.forEach(b => { b.disabled = !b.checked && checked >= maxLangs; });
+  langNote.textContent = checked >= maxLangs
+    ? `Maximum ${maxLangs} languages selected.`
+    : `Up to ${maxLangs} languages (${checked} selected).`;
+}
+
+function renderLangs(langs) {
+  langList.innerHTML = "";
+  langs.forEach(code => {
+    const label = document.createElement("label");
+    label.className = "check";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = code;
+    if (code === "eng") cb.checked = true;
+    cb.addEventListener("change", enforceLangCap);
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode(" " + code));
+    langList.appendChild(label);
+  });
+  enforceLangCap();
+}
+
+async function loadTessLangs() {
+  if (langsLoaded) return;
+  try {
+    const res = await apiFetch("/tesseract/langs");
+    if (!res.ok) return;
+    const data = await res.json();
+    const cap = Number(data.max_langs);
+    if (Number.isInteger(cap) && cap > 0) maxLangs = cap;
+    renderLangs((data.langs || []).sort());
+    langsLoaded = true;
+  } catch (err) {
+    // Empty picker: server-side default languages apply on submit.
+  }
+}
+
+async function initEngines() {
+  if (enginesInfo) { applyEngineVisibility(); return; }
+  try {
+    const res = await apiFetch("/version");
+    enginesInfo = res.ok ? ((await res.json()).engines || null) : null;
+  } catch (err) {
+    enginesInfo = null;
+  }
+  if (!enginesInfo) {
+    // Version unreachable: keep the marker-only default UI.
+    engineSelect.value = "marker";
+    applyEngineVisibility();
+    return;
+  }
+  for (const opt of engineSelect.options) {
+    const available = !!enginesInfo[opt.value];
+    opt.hidden = !available;
+    opt.disabled = !available;
+  }
+  if (enginesInfo.marker) engineSelect.value = "marker";
+  else if (enginesInfo.tesseract) engineSelect.value = "tesseract";
+  applyEngineVisibility();
+  if (enginesInfo.tesseract) loadTessLangs();
+}
+
+engineSelect.addEventListener("change", () => {
+  applyEngineVisibility();
+  if (engineSelect.value === "tesseract") loadTessLangs();
+});
+langFilter.addEventListener("input", () => {
+  const q = langFilter.value.trim().toLowerCase();
+  for (const label of langList.querySelectorAll("label")) {
+    label.style.display = label.textContent.toLowerCase().includes(q) ? "" : "none";
+  }
 });
 
 boot();

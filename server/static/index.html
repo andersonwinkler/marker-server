@@ -32,6 +32,33 @@
         <div><span class="drop-icon">📁</span><strong>Drop a file here</strong><span id="filename">PDF, image, Word, PowerPoint, Excel, HTML, or EPUB</span></div>
       </label>
       <div><button type="button" id="pick" class="secondary">Choose a file</button></div>
+      <label class="field">Engine
+        <select id="engine" name="engine">
+          <option value="tesseract">Tesseract (fast)</option>
+          <option value="marker" selected>Marker (high quality)</option>
+        </select>
+      </label>
+      <div id="tesseract-options" hidden>
+        <label class="field">Languages
+          <input type="text" id="langfilter" placeholder="Filter languages…" autocomplete="off">
+          <div id="langlist"></div>
+          <p id="lang-note" class="hint">Up to 5 languages.</p>
+        </label>
+        <label class="field">Profile
+          <select id="tess-profile">
+            <option value="clean" selected>Clean text</option>
+            <option value="paginated">Paginated (page breaks)</option>
+          </select>
+        </label>
+        <label class="field">OCR engine mode
+          <select id="oem" name="oem">
+            <option value="0">Legacy (0)</option>
+            <option value="1" selected>Neural nets / LSTM (1)</option>
+            <option value="2">Legacy + LSTM (2)</option>
+          </select>
+        </label>
+      </div>
+      <div id="marker-options">
       <div class="row">
         <label class="field">Profile
           <select name="profile">
@@ -63,6 +90,7 @@
       <label class="check"><input type="checkbox" name="force_ocr"> Force OCR on every page</label>
       <label class="check"><input type="checkbox" name="use_llm" checked> Use vision LLM (server-configured)</label>
       <label class="check"><input type="checkbox" name="text_only"> Text only (no images in output)</label>
+      </div>
       <div><button id="go" type="submit">Convert</button></div>
     </form>
     <p id="status"></p>

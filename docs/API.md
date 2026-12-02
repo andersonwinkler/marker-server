@@ -98,7 +98,8 @@ Returns install provenance. **Never** includes `openai_base_url` or
 
 ```json
 {
-  "marker_server_config": "/opt/marker-server/0.2.1/config.json",
+  "marker_server_config": "/opt/marker-server/0.3.0/config.json",
+  "engines": { "marker": true, "tesseract": false },
   "marker_home": "/opt/marker/2.2.0",
   "marker_python": "/opt/marker/2.2.0/venv/bin/python",
   "marker_home_error": null,
@@ -127,13 +128,40 @@ Returns install provenance. **Never** includes `openai_base_url` or
 
 | Field | Type | Notes |
 |-------|------|-------|
+| `engines` | object | Which engines this install serves (`marker`, `tesseract`); from the `engines` config section |
 | `marker_home_error` | string\|null | Set if `marker.home` is missing/invalid |
+| `marker_version` | string\|null | `null` on tesseract-only installs (Marker not installed) |
 | `llm_enabled` | bool | From server config default |
 | `llm_model` | string\|null | Model id only when LLM is enabled |
 | `progress_stall_seconds` | int | From `runtime` |
 | `worker_ready_seconds` | int | From `runtime` |
 | `job_ttl_seconds` | int | From `runtime` (effective floor 60s on the job store) |
 | `chunking` | object | Server default chunking knobs |
+
+### `GET /api/v1/tesseract/langs`
+
+Lists the languages installed for the configured Tesseract binary
+(`tesseract.binary` / `tesseract.tessdata_dir`). The result is cached per
+process: newly installed language packs appear after a server restart.
+Intended for the upload UI's
+language picker.
+
+#### Response `200`
+
+```json
+{ "langs": ["afr", "ara", "eng", "deu"], "max_langs": 5 }
+```
+
+`langs` omits `osd` and `equ` (orientation and equation data, not text
+languages). `max_langs` is `tesseract.max_langs`; the upload UI uses it as
+the picker cap.
+
+#### Errors
+
+| Status | When |
+|--------|------|
+| `404` | The `tesseract` engine is disabled in config |
+| `503` | The language probe failed (broken/absent install) |
 
 ### `POST /api/v1/jobs`
 
@@ -147,8 +175,13 @@ Multipart form upload. Starts a job and returns immediately with a
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `file` | file | **yes** | — | Document to convert (PDF and other Marker-supported types) |
-| `profile` | string | no | `clean` | Delivery profile (see [Profiles](#profiles)) |
-| `page_range` | string | no | all pages | e.g. `0,5-10,20` (0-based). **Disables auto-chunking** for this request |
+| `engine` | string | no | `marker` if enabled, else `tesseract` | `marker` \| `tesseract` (see [Engine selection](#engine-selection)) |
+| `langs` | string | no | `tesseract.default_langs` | Tesseract only. `'+'`- or comma-separated codes, e.g. `eng+deu`; at most `tesseract.max_langs` and each must be installed (see [`GET /api/v1/tesseract/langs`](#get-apiv1tesseractlangs)) |
+| `oem` | int | no | `1` | Tesseract only. OCR engine mode: `0` legacy \| `1` LSTM \| `2` legacy+LSTM |
+| `psm` | int\|string | no | `3` | Tesseract only. Page segmentation: `0`–`13` or a symbolic name. `auto` is `3`; `single_block` is `6` |
+| `dpi` | int | no | `tesseract.default_dpi` | Tesseract only. Rasterization DPI, `72`–`tesseract.max_dpi` |
+| `profile` | string | no | `clean` | Delivery profile (see [Profiles](#profiles)). Tesseract only accepts `clean` \| `paginated` |
+| `page_range` | string | no | all pages | e.g. `0,5-10,20` (0-based). **Disables auto-chunking** for this request. Not supported with `engine=tesseract` |
 | `mode` | string | no | Marker default | `balanced` \| `fast` |
 | `force_ocr` | bool | no | `false` | Force OCR on every page |
 | `paginate_output` | bool | no | from profile | Page separators in markdown |
@@ -179,6 +212,31 @@ Multipart form upload. Starts a job and returns immediately with a
 
 Boolean form fields accept `true` / `false` / `1` / `0` / `yes` / `no` / `on`
 (case-insensitive).
+
+#### Engine selection
+
+Every install serves one or both engines, per the `engines` config section:
+
+- **`marker`** — full-quality Marker/Surya conversion (all options above).
+- **`tesseract`** — fast plain-OCR path using the distro Tesseract binary.
+  Only these fields apply: `langs`, `oem`, `psm`, `dpi`, and `profile`
+  (`clean` | `paginated`, joined with `\n\n---\n\n` for `paginated`).
+  Supported file types: PDF, PNG, JPEG, TIFF, BMP, GIF, WebP. Output is the
+  engine's plain text (delivered through the same markdown result fields);
+  `blocks[]` and HTML are not produced.
+
+Rules:
+
+- `engine` omitted → `marker` when enabled, else `tesseract`. Both engines
+  disabled → `503`. Unknown engine or a disabled engine → `400`.
+- Tesseract-only fields are validated **at enqueue**: bad `langs` (over cap
+  or not installed), `oem`, `psm`, `dpi`, unsupported `profile`/`page_range`,
+  or an unsupported file type answer `400` immediately — never a `failed`
+  job.
+- `engine=marker` **silently ignores** `langs`/`oem`/`psm`/`dpi` (back
+  compatible with existing clients).
+- The two engines have separate queues: a long Marker job never delays a
+  Tesseract job.
 
 #### Not accepted (ignored / stripped)
 
@@ -216,6 +274,19 @@ curl -sS \
   -F 'block_text_format=plain' \
   -F 'filter_block_types=PageHeader,PageFooter' \
   -F 'image_delivery=none' \
+  http://127.0.0.1:8001/api/v1/jobs
+```
+
+Tesseract quick-run example:
+
+```bash
+curl -sS \
+  -H "Authorization: Bearer $KEY" \
+  -F 'file=@scan.pdf' \
+  -F 'engine=tesseract' \
+  -F 'langs=eng+deu' \
+  -F 'oem=1' \
+  -F 'dpi=300' \
   http://127.0.0.1:8001/api/v1/jobs
 ```
 

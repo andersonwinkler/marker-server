@@ -35,19 +35,54 @@ recommended).
 
 | Key | Meaning |
 |-----|---------|
+| `engines` | Which conversion engines this install serves (back-compat: absent = `marker` only) |
 | `marker` | Vanilla Marker prefix + optional Python override |
+| `tesseract` | Fast-path OCR engine (distro Tesseract) |
 | `auth` | Bearer API key |
 | `runtime` | Bind, GPU, uploads, TTL, stall, path allowlist |
 | `surya` | OCR inference backend (vLLM / llamacpp) |
 | `llm` | Server-only vision LLM defaults |
 | `chunking` | Long-PDF page-window defaults |
 
+## `engines`
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `marker` | `true` | Serve the Marker/Surya engine. Requires `marker.home` when enabled. |
+| `tesseract` | `false` | Serve the Tesseract fast path. Enabling it never requires Marker; a tesseract-only install is fully supported. |
+
+Config load performs **no binary probing** — enabling an engine only declares
+intent; paths are validated for shape (absolute), not existence. If the
+`engines` key is absent entirely, the legacy 0.2.x default applies
+(`marker: true`, `tesseract: false`). Both `false` is rejected at load: there
+would be nothing to serve.
+
 ## `marker`
 
 | Key | Meaning |
 |-----|---------|
-| `home` | Absolute vanilla Marker prefix (required). Also accept `MARKER_HOME`. |
+| `home` | Absolute vanilla Marker prefix (required when the `marker` engine is enabled). Also accept `MARKER_HOME`. |
 | `python` | Optional interpreter override; default `home/venv/bin/python` (or `MARKER_PYTHON`) |
+
+## `tesseract`
+
+All keys optional; defaults shown. Mirrors `marker`: admin opts in, and may
+point at a non-distro install.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `binary` | `/usr/bin/tesseract` | Absolute path to the Tesseract executable |
+| `pdftoppm_binary` | `/usr/bin/pdftoppm` | Absolute path used to rasterize PDFs (poppler-utils). Page count uses `pdfinfo` in the same directory |
+| `tessdata_dir` | `null` | `null` = Tesseract’s own default (`/usr/share/tesseract-ocr/5/tessdata`) |
+| `default_langs` | `"eng"` | Used when a request omits `langs` (`'+'`-separated) |
+| `max_langs` | `5` | Upper bound on languages per request (also enforced in the UI picker) |
+| `default_dpi` | `300` | PDF rasterization DPI when a request omits `dpi` |
+| `max_dpi` | `600` | Upper bound on request `dpi` (floor 72) |
+| `timeout_seconds` | `600` | Per-page limit for both `pdftoppm` and Tesseract. Cancel and stall also kill that worker’s process group, so a running rasterize or OCR stops with the job |
+
+The engine itself is stdlib-only (`server/tesseract.py`) — it runs on CPU,
+needs no GPU, and never touches Marker/Surya. Tesseract jobs run in their
+own queue, in parallel with Marker jobs.
 
 ## `auth`
 

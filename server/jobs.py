@@ -12,6 +12,7 @@ so the next worker does not reconnect to a hung vLLM/llama-server.
 import multiprocessing as mp
 import os
 import queue
+import signal
 import threading
 import time
 import traceback
@@ -20,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
 
-from config import config_path
+from config import config_path, engine_enabled
 from convert_worker import worker_main
 from surya_cleanup import stop_surya_inference_servers
 
@@ -48,6 +49,7 @@ class Job:
     options: dict
     # Only delete filepath after the job if we created it (uploads).
     delete_filepath: bool = False
+    engine: str = 'marker'
     status: str = 'queued'  # queued|running|done|failed|cancelled
     created_at: str = field(default_factory=_utcnow)
     started_at: Optional[str] = None
@@ -65,6 +67,22 @@ class Job:
     worker_active: bool = False
 
 
+def _status_payload(job: Job) -> dict:
+    '''Public status shape for any job (engine field included).'''
+    return {
+        'job_id': job.job_id,
+        'status': job.status,
+        'created_at': job.created_at,
+        'started_at': job.started_at,
+        'finished_at': job.finished_at,
+        'progress': {
+            'done': int(job.progress.get('done') or 0),
+            'total': int(job.progress.get('total') or 0)},
+        'stage': job.stage,
+        'error': job.error,
+        'engine': job.engine}
+
+
 class JobManager:
     '''
     In-process FIFO scheduler + killable conversion subprocess.
@@ -80,7 +98,8 @@ class JobManager:
             upload_dir: Optional[str] = None,
             job_ttl_seconds: int = 3600,
             progress_stall_seconds: int = 7200,
-            worker_ready_timeout: float = 1800.0):
+            worker_ready_timeout: float = 1800.0,
+            engine: str = 'marker'):
         self._upload_dir = (
             os.path.realpath(upload_dir) if upload_dir else None)
         self._job_ttl_seconds = max(60, int(job_ttl_seconds))
@@ -101,11 +120,14 @@ class JobManager:
         self._current_job_id: Optional[str] = None
         self._shutdown = False
         self._kill_ocr_requested = False
+        self.engine = engine
         self._worker = threading.Thread(
-            target=self._worker_loop, name='marker-job-worker', daemon=True)
+            target=self._worker_loop,
+            name=f'{engine}-job-worker', daemon=True)
         self._worker.start()
         self._reaper = threading.Thread(
-            target=self._reaper_loop, name='marker-job-reaper', daemon=True)
+            target=self._reaper_loop,
+            name=f'{engine}-job-reaper', daemon=True)
         self._reaper.start()
 
     def submit(
@@ -118,7 +140,8 @@ class JobManager:
             job_id=job_id,
             filepath=filepath,
             options=options,
-            delete_filepath=bool(delete_filepath))
+            delete_filepath=bool(delete_filepath),
+            engine=self.engine)
         with self._cv:
             self._purge_expired_locked()
             self._jobs[job_id] = job
@@ -165,17 +188,7 @@ class JobManager:
         self._kill_worker(stop_ocr=False)
 
     def status_dict(self, job: Job) -> dict:
-        return {
-            'job_id': job.job_id,
-            'status': job.status,
-            'created_at': job.created_at,
-            'started_at': job.started_at,
-            'finished_at': job.finished_at,
-            'progress': {
-                'done': int(job.progress.get('done') or 0),
-                'total': int(job.progress.get('total') or 0)},
-            'stage': job.stage,
-            'error': job.error}
+        return _status_payload(job)
 
     def _under_upload_dir(self, filepath: str) -> bool:
         if not self._upload_dir or not filepath:
@@ -261,8 +274,8 @@ class JobManager:
             cfg = config_path() or ''
             self._proc = self._ctx.Process(
                 target=worker_main,
-                args=(self._cmd_q, self._event_q, cfg, _SERVER_DIR),
-                name='marker-convert-worker',
+                args=(self._cmd_q, self._event_q, cfg, _SERVER_DIR, self.engine),
+                name=f'{self.engine}-convert-worker',
                 daemon=True)
             self._proc.start()
             event_q = self._event_q
@@ -285,6 +298,17 @@ class JobManager:
                 raise RuntimeError(
                     'Conversion worker ready wait failed')
             if evt and evt[0] == 'ready':
+                # Verify the worker reports the expected engine
+                payload = evt[2] if len(evt) > 2 else {}
+                if not payload or not isinstance(payload, dict):
+                    # Legacy payload (None) - accept for back-compat
+                    pass
+                elif 'engine' in payload:
+                    if payload['engine'] != self.engine:
+                        self._kill_worker(stop_ocr=False)
+                        raise RuntimeError(
+                            f'Worker reports engine "{payload["engine"]}" '
+                            f'but expected "{self.engine}"')
                 self._worker_ready.set()
                 return
         self._kill_worker(stop_ocr=False)
@@ -303,12 +327,25 @@ class JobManager:
             self._event_q = None
             if proc is not None:
                 try:
-                    if proc.is_alive():
-                        proc.terminate()
+                    # Tesseract's worker is a session leader. Signal the group
+                    # on the way out even if the worker itself has already
+                    # exited, so pdftoppm and tesseract cannot keep running.
+                    # Marker keeps the single-process terminate/kill it had.
+                    if self.engine == 'tesseract':
+                        if proc.is_alive() and not _signal_worker_group(
+                                proc, signal.SIGTERM):
+                            proc.terminate()
                         proc.join(timeout=5)
-                    if proc.is_alive():
-                        proc.kill()
+                        if not _signal_worker_group(proc, signal.SIGKILL) and proc.is_alive():
+                            proc.kill()
                         proc.join(timeout=5)
+                    else:
+                        if proc.is_alive():
+                            proc.terminate()
+                            proc.join(timeout=5)
+                        if proc.is_alive():
+                            proc.kill()
+                            proc.join(timeout=5)
                 except Exception:
                     pass
             for q in (cmd_q, event_q):
@@ -320,7 +357,7 @@ class JobManager:
                     pass
             do_ocr = stop_ocr or self._kill_ocr_requested
             self._kill_ocr_requested = False
-        if do_ocr:
+        if self.engine == 'marker' and do_ocr:
             try:
                 n = stop_surya_inference_servers()
                 if n:
@@ -363,7 +400,7 @@ class JobManager:
                         flush=True)
                     self._worker = threading.Thread(
                         target=self._worker_loop,
-                        name='marker-job-worker', daemon=True)
+                        name=f'{self.engine}-job-worker', daemon=True)
                     self._worker.start()
             if kill:
                 self._kill_worker(stop_ocr=True)
@@ -561,3 +598,116 @@ class JobManager:
                 return
             elif kind == 'ready':
                 continue
+
+
+def _signal_worker_group(proc, sig) -> bool:
+    '''Signal the worker process group.
+
+    The Tesseract worker calls setsid(), so its pid is the group id and this
+    also stops pdftoppm and tesseract. A worker that is not a group leader
+    makes killpg fail; the caller then signals the process alone.
+    '''
+    if proc is None or not proc.pid:
+        return False
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    return True
+
+
+# Per-engine JobManager registry.
+_managers: dict[str, JobManager] = {}
+_managers_lock = threading.Lock()
+
+# Runtime kwargs applied to managers created by get_manager (set once by the
+# app lifespan via configure(); tests may set them too). First create wins.
+_manager_kwargs: dict = {}
+
+
+def configure(**kwargs):
+    '''Set JobManager constructor kwargs used for lazily created managers.
+
+    Recognized: upload_dir, job_ttl_seconds, progress_stall_seconds,
+    worker_ready_timeout. Values persist until the next configure().
+    '''
+    global _manager_kwargs
+    _manager_kwargs = dict(kwargs)
+
+
+def _manager_snapshot() -> list:
+    with _managers_lock:
+        return list(_managers.values())
+
+
+def get_manager(engine: str) -> JobManager:
+    '''Create and return a JobManager for the given engine (lazy).'''
+    with _managers_lock:
+        manager = _managers.get(engine)
+        if manager is not None:
+            return manager
+        from config import load_config
+        config = load_config()
+        if not engine_enabled(config, engine):
+            raise ValueError(f'engine "{engine}" is disabled')
+        kwargs = {k: v for k, v in _manager_kwargs.items() if v is not None}
+        kwargs['engine'] = engine
+        manager = JobManager(**kwargs)
+        _managers[engine] = manager
+        return manager
+
+
+def submit(filepath: str, options: dict, delete_filepath: bool = False, engine: Optional[str] = None) -> Job:
+    '''
+    Submit a job for conversion.
+
+    engine=None: resolve to marker if enabled, tesseract if marker disabled but tesseract enabled.
+    Both disabled: raise.
+    '''
+    from config import load_config
+    config = load_config()
+    if engine is None:
+        if engine_enabled(config, 'marker'):
+            engine = 'marker'
+        elif engine_enabled(config, 'tesseract'):
+            engine = 'tesseract'
+        else:
+            raise ValueError('no engine enabled (marker and tesseract both disabled)')
+    manager = get_manager(engine)
+    return manager.submit(filepath, options, delete_filepath)
+
+
+def get(job_id: str) -> Optional[Job]:
+    '''Lookup a job by id across all managers.'''
+    for manager in _manager_snapshot():
+        job = manager.get(job_id)
+        if job is not None:
+            return job
+    return None
+
+
+def release(job_id: str) -> Optional[Job]:
+    '''Release a job (drop finished, cancel running) across all managers.'''
+    for manager in _manager_snapshot():
+        job = manager.release(job_id)
+        if job is not None:
+            return job
+    return None
+
+
+def status_dict(job: Job) -> dict:
+    '''Status dict for a job, routed to the manager that owns it.'''
+    for manager in _manager_snapshot():
+        if manager.get(job.job_id) is not None:
+            return manager.status_dict(job)
+    # Job was already released; fall back to the marker-style shape.
+    return JobManager.status_dict(None, job)
+
+
+def shutdown():
+    '''Shutdown all JobManagers and their workers.'''
+    with _managers_lock:
+        managers = list(_managers.values())
+        _managers.clear()
+    for manager in managers:
+        manager.shutdown()

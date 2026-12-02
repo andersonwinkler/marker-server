@@ -52,5 +52,19 @@
     "table_llm_fallback": true,
     "seam_polish": true,
     "seam_chars": 600
+  },
+  "engines": {
+    "marker": true,
+    "tesseract": false
+  },
+  "tesseract": {
+    "binary": "/usr/bin/tesseract",
+    "tessdata_dir": null,
+    "pdftoppm_binary": "/usr/bin/pdftoppm",
+    "default_langs": "eng",
+    "max_langs": 5,
+    "default_dpi": 300,
+    "max_dpi": 600,
+    "timeout_seconds": 600
   }
 }

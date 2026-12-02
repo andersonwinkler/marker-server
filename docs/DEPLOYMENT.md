@@ -67,6 +67,22 @@ Read the API key:
 sudo python3 -c "import json;print(json.load(open('/opt/marker-server/current/config.json'))['auth']['api_key'])"
 ```
 
+## Tesseract fast path (optional)
+
+- Install from the distro: `apt install tesseract-ocr poppler-utils`
+  (plus any `tesseract-ocr-<code>` language packs). `poppler-utils` supplies
+  both `pdftoppm` and `pdfinfo` (page count; expected beside `pdftoppm`).
+  Override locations in
+  `tesseract.binary` / `tesseract.pdftoppm_binary` / `tesseract.tessdata_dir`.
+- Enable with `engines.tesseract: true` in `config.json` and restart.
+  Tesseract is CPU-only: no GPU, Docker, or Surya involvement.
+- **Tesseract-only install** (`engines.marker: false`): `bin/run-server.sh`
+  detects the disabled Marker engine and runs on the install’s tooling venv
+  (`/opt/marker-server/<version>/venv`) instead of Marker’s interpreter — no
+  `marker.home` needed anywhere.
+- Verify: `curl http://127.0.0.1:8001/api/v1/tesseract/langs` returns the
+  installed languages; submit with `-F 'engine=tesseract'`.
+
 ## systemd
 
 Unit: [`../systemd/marker-server.service`](../systemd/marker-server.service).

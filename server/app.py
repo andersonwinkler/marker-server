@@ -13,7 +13,7 @@ import re
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Annotated, Optional, Union
 
 import click
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -25,11 +25,11 @@ from starlette.responses import JSONResponse
 from api_auth import apply_openapi_security, enforce_api_key
 from config import (
     apply_runtime_env, chunking_defaults_from_env, config_path,
-    llm_defaults_from_env, marker_home, marker_python, runtime_settings,
-    upload_dir)
-from convert import pkg_version
+    engine_enabled, llm_defaults_from_env, load_config, marker_home,
+    marker_python, runtime_settings, tesseract_binary, tesseract_max_dpi,
+    tesseract_max_langs, tesseract_tessdata_dir, upload_dir)
 from http_limits import max_upload_bytes, reject_oversized_content_length
-from jobs import JobManager
+import jobs
 
 # Apply CUDA / Surya / cache paths from config before Marker imports models.
 apply_runtime_env()
@@ -81,17 +81,16 @@ def _path_allowed(filepath: str) -> bool:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Marker models load in the conversion subprocess (started by JobManager).
+    # JobManagers are created per engine lazily on first submit (U3a registry).
     rt = runtime_settings()
-    jobs = JobManager(
+    jobs.configure(
         upload_dir=UPLOAD_DIRECTORY,
         job_ttl_seconds=int(rt.get('job_ttl_seconds') or 3600),
         progress_stall_seconds=int(rt.get('progress_stall_seconds') or 7200),
         worker_ready_timeout=float(
             rt.get('worker_ready_seconds') or 1800))
-    app_data['jobs'] = jobs
     yield
     jobs.shutdown()
-    app_data.pop('jobs', None)
 
 
 app = FastAPI(
@@ -132,9 +131,9 @@ def custom_openapi():
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'VERSION')
     try:
         with open(ver_path, encoding='utf-8') as fp:
-            version = fp.read().strip() or '0.2.1'
-        except OSError:
-        version = '0.2.1'
+            version = fp.read().strip() or '0.3.0'
+    except OSError:
+        version = '0.3.0'
     schema = get_openapi(
         title=app.title,
         version=version,
@@ -205,7 +204,7 @@ async def redoc_ui():
 
 @app.get('/api/v1/version')
 async def version():
-    '''Packages + marker.home. Never returns LLM URL/key.'''
+    '''Packages + marker.home + enabled engines. Never returns LLM URL/key.'''
     defaults = llm_defaults_from_env()
     chunk = chunking_defaults_from_env()
     rt = runtime_settings()
@@ -217,13 +216,26 @@ async def version():
         home_error = str(exc)
     else:
         home_error = None
+    # D15: marker may not be installed at all (tesseract-only deployments);
+    # the version endpoint must still answer, reporting None versions.
+    try:
+        from convert import pkg_version
+        marker_version = pkg_version('marker-pdf')
+        surya_version = pkg_version('surya-ocr')
+    except Exception:
+        marker_version = None
+        surya_version = None
+    cfg = load_config()
     return {
         'marker_server_config': config_path(),
+        'engines': {
+            'marker': engine_enabled(cfg, 'marker'),
+            'tesseract': engine_enabled(cfg, 'tesseract')},
         'marker_home': home,
         'marker_python': py,
         'marker_home_error': home_error,
-        'marker_version': pkg_version('marker-pdf'),
-        'surya_version': pkg_version('surya-ocr'),
+        'marker_version': marker_version,
+        'surya_version': surya_version,
         'cuda_visible_devices': rt.get('cuda_visible_devices'),
         'llm_enabled': bool(defaults.get('use_llm')),
         'llm_model': defaults.get('openai_model') if defaults.get('use_llm') else None,
@@ -231,6 +243,28 @@ async def version():
         'worker_ready_seconds': rt.get('worker_ready_seconds'),
         'job_ttl_seconds': rt.get('job_ttl_seconds'),
         'chunking': chunk}
+
+
+@app.get('/api/v1/tesseract/langs')
+async def tesseract_langs():
+    '''Installed Tesseract languages for the configured binary/tessdata.
+
+    404 when the tesseract engine is disabled (DA-14); 503 when the binary
+    probe fails (broken install), so the UI can hide the language picker.
+    '''
+    cfg = load_config()
+    if not engine_enabled(cfg, 'tesseract'):
+        raise HTTPException(status_code=404, detail='tesseract engine is not enabled')
+    try:
+        langs = sorted(_installed_tesseract_langs(cfg))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503, detail=f'tesseract language probe failed: {exc}')
+    return {
+        'langs': langs,
+        'max_langs': int(tesseract_max_langs(cfg) or 5)}
 
 
 class CommonParams(BaseModel):
@@ -280,11 +314,143 @@ class CommonParams(BaseModel):
         Optional[str], Field(description='inline_base64|refs_only|none')] = None
     filter_block_types: Annotated[Optional[str], Field(default=None)] = None
     filename: Annotated[Optional[str], Field(default=None)] = None
+    engine: Annotated[
+        Optional[str],
+        Field(description='Conversion engine: marker|tesseract '
+              '(default: marker when enabled, else tesseract)')] = None
+    langs: Annotated[
+        Optional[str],
+        Field(description='Tesseract languages, e.g. "eng+deu" '
+              '(cap and availability enforced server-side)')] = None
+    oem: Annotated[
+        Optional[int],
+        Field(description='Tesseract OCR engine mode: 0 legacy | 1 LSTM | '
+              '2 legacy+LSTM')] = None
+    psm: Annotated[
+        Optional[Union[int, str]],
+        Field(description='Tesseract page segmentation mode: 0-13 or '
+              'symbolic name (auto is 3, single_block is 6)')] = None
+    dpi: Annotated[
+        Optional[int],
+        Field(description='Tesseract rasterization DPI (72..max_dpi)')] = None
+
+
+# File types the Tesseract path can ingest (via pdftoppm for PDFs).
+_TESSERACT_EXTS = {
+    '.pdf', '.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.gif', '.webp'}
+
+# Cached `tesseract --list-langs` results, keyed by (binary, tessdata_dir).
+_tess_langs_cache: dict = {}
+
+
+def _installed_tesseract_langs(cfg) -> set:
+    import tesseract as tess_mod
+    key = (tesseract_binary(cfg), tesseract_tessdata_dir(cfg))
+    if key not in _tess_langs_cache:
+        _tess_langs_cache[key] = set(
+            tess_mod.list_languages(key[0], key[1]))
+    return _tess_langs_cache[key]
+
+
+def _resolve_engine(engine: Optional[str]) -> str:
+    '''Validate the engine parameter and resolve the default (D5/D6).'''
+    if engine in (None, ''):
+        cfg = load_config()
+        if engine_enabled(cfg, 'marker'):
+            return 'marker'
+        if engine_enabled(cfg, 'tesseract'):
+            return 'tesseract'
+        raise HTTPException(
+            status_code=503,
+            detail='no engine enabled (marker and tesseract both disabled)')
+    if engine not in ('marker', 'tesseract'):
+        raise HTTPException(
+            status_code=400, detail=f'unknown engine: {engine!r}')
+    if not engine_enabled(load_config(), engine):
+        raise HTTPException(
+            status_code=400, detail=f'engine not enabled: {engine}')
+    return engine
+
+
+def _tesseract_options(params: CommonParams) -> dict:
+    '''Validate Tesseract-only parameters at enqueue time (DA-14: user
+    input errors answer 400 at submit, never as a failed job). Returns the
+    normalized worker options subset; raises HTTPException on bad input.
+    '''
+    import tesseract as tess_mod
+    cfg = load_config()
+    profile = params.profile or 'clean'
+    if profile not in ('clean', 'paginated'):
+        raise HTTPException(
+            status_code=400,
+            detail='tesseract engine supports profiles clean|paginated')
+    if params.page_range:
+        raise HTTPException(
+            status_code=400,
+            detail='tesseract engine does not support page_range')
+    name = params.filename or params.filepath or ''
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in _TESSERACT_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                'tesseract engine supports '
+                f'{", ".join(sorted(_TESSERACT_EXTS))} (got {ext or name})'))
+    out: dict = {'profile': profile}
+    if params.langs:
+        langs = [p.strip() for p in params.langs.replace('+', ',').split(',')]
+        langs = [p for p in langs if p]
+        if not langs:
+            raise HTTPException(status_code=400, detail='langs is empty')
+        max_langs = int(tesseract_max_langs(cfg) or 5)
+        if len(langs) > max_langs:
+            raise HTTPException(
+                status_code=400,
+                detail=f'tesseract engine allows at most {max_langs} languages')
+        try:
+            installed = _installed_tesseract_langs(cfg)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f'tesseract language probe failed: {exc}')
+        unknown = [l for l in langs if l not in installed]
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f'languages not installed: {", ".join(unknown)}')
+        out['langs'] = langs
+    if params.oem is not None:
+        if isinstance(params.oem, bool) or params.oem not in (0, 1, 2):
+            raise HTTPException(
+                status_code=400,
+                detail='tesseract oem must be 0, 1 or 2 '
+                       f'(got {params.oem!r})')
+        out['oem'] = params.oem
+    if params.psm not in (None, ''):
+        candidate = int(params.psm) if str(params.psm).isdigit() else params.psm
+        try:
+            out['psm'] = tess_mod.psm_value(candidate)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f'invalid psm: {exc}')
+    if params.dpi is not None:
+        max_dpi = int(tesseract_max_dpi(cfg) or 600)
+        if (isinstance(params.dpi, bool) or not isinstance(params.dpi, int)
+                or params.dpi < 72 or params.dpi > max_dpi):
+            raise HTTPException(
+                status_code=400,
+                detail=f'tesseract dpi must be an int in 72..{max_dpi} '
+                       f'(got {params.dpi!r})')
+        out['dpi'] = params.dpi
+    return out
 
 
 def _options_from_params(params: CommonParams) -> dict:
     options = params.model_dump()
     options.pop('filepath', None)
+    # Engine routing is not a worker option; tesseract-only params are
+    # merged by the endpoint (marker jobs silently ignore them, DA-14).
+    for key in ('engine', 'langs', 'oem', 'psm', 'dpi'):
+        options.pop(key, None)
     chunk_defaults = chunking_defaults_from_env()
     for key, default in chunk_defaults.items():
         if options.get(key) is None:
@@ -292,10 +458,10 @@ def _options_from_params(params: CommonParams) -> dict:
     return {k: v for k, v in options.items() if v is not None}
 
 
-def _submit(filepath: str, options: dict, delete_filepath: bool = False) -> dict:
-    jobs: JobManager = app_data['jobs']
+def _submit(filepath: str, options: dict, engine: str,
+            delete_filepath: bool = False) -> dict:
     job = jobs.submit(
-        filepath, options, delete_filepath=delete_filepath)
+        filepath, options, delete_filepath=delete_filepath, engine=engine)
     return jobs.status_dict(job)
 
 
@@ -319,10 +485,13 @@ async def convert_pdf(params: CommonParams):
                 'use POST /api/v1/jobs)'))
     if not os.path.isfile(params.filepath):
         raise HTTPException(status_code=400, detail='filepath not found')
+    engine = _resolve_engine(params.engine)
     options = _options_from_params(params)
     options['filename'] = options.get('filename') or os.path.basename(
         params.filepath)
-    return _submit(params.filepath, options, delete_filepath=False)
+    if engine == 'tesseract':
+        options.update(_tesseract_options(params))
+    return _submit(params.filepath, options, engine, delete_filepath=False)
 
 
 @app.post('/api/v1/jobs')
@@ -357,34 +526,17 @@ async def convert_pdf_upload(
     block_text_format: Optional[str] = Form(default=None),
     image_delivery: Optional[str] = Form(default=None),
     filter_block_types: Optional[str] = Form(default=None),
+    engine: Optional[str] = Form(default=None),
+    langs: Optional[str] = Form(default=None),
+    oem: Optional[int] = Form(default=None),
+    psm: Optional[str] = Form(default=None),
+    dpi: Optional[int] = Form(default=None),
     file: UploadFile = File(..., description='PDF or document to convert')):
     original_name = _safe_upload_basename(file.filename)
-    upload_path = os.path.join(
-        UPLOAD_DIRECTORY, f'{uuid.uuid4().hex}_{original_name}')
-    max_bytes = max_upload_bytes()
-    written = 0
-    try:
-        with open(upload_path, 'wb') as upload_file:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if max_bytes > 0 and written > max_bytes:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f'Upload exceeds max_upload_bytes ({max_bytes})')
-                upload_file.write(chunk)
-    except Exception:
-        try:
-            if os.path.isfile(upload_path):
-                os.remove(upload_path)
-        except OSError:
-            pass
-        raise
-
+    # Resolve engine and validate parameters BEFORE touching disk so bad
+    # requests answer 400 without leaving uploads behind (DA-14).
     params = CommonParams(
-        filepath=upload_path,
+        filepath=None,
         profile=profile,
         page_range=page_range,
         mode=mode,
@@ -414,14 +566,48 @@ async def convert_pdf_upload(
         block_text_format=block_text_format,
         image_delivery=image_delivery,
         filter_block_types=filter_block_types,
-        filename=original_name)
+        filename=original_name,
+        engine=engine,
+        langs=langs,
+        oem=oem,
+        psm=psm,
+        dpi=dpi)
+    engine_name = _resolve_engine(params.engine)
+    tess_options = _tesseract_options(params) if engine_name == 'tesseract' else None
+
+    upload_path = os.path.join(
+        UPLOAD_DIRECTORY, f'{uuid.uuid4().hex}_{original_name}')
+    max_bytes = max_upload_bytes()
+    written = 0
+    try:
+        with open(upload_path, 'wb') as upload_file:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if max_bytes > 0 and written > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f'Upload exceeds max_upload_bytes ({max_bytes})')
+                upload_file.write(chunk)
+    except Exception:
+        try:
+            if os.path.isfile(upload_path):
+                os.remove(upload_path)
+        except OSError:
+            pass
+        raise
+
+    params.filepath = upload_path
     options = _options_from_params(params)
-    return _submit(upload_path, options, delete_filepath=True)
+    if tess_options is not None:
+        options.update(tess_options)
+    return _submit(upload_path, options, engine_name, delete_filepath=True)
 
 
 @app.get('/api/v1/jobs/{job_id}')
 async def job_status(job_id: str):
-    jobs: JobManager = app_data['jobs']
     job = jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail='Unknown job_id')
@@ -434,7 +620,6 @@ async def job_result(job_id: str):
     Return the conversion payload. Results stay until job TTL or DELETE.
     Safe to retry after a dropped connection.
     '''
-    jobs: JobManager = app_data['jobs']
     job = jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail='Unknown job_id')
@@ -470,7 +655,6 @@ async def job_cancel(job_id: str):
     '''
     Cancel a queued/running job, or release a finished job (free memory early).
     '''
-    jobs: JobManager = app_data['jobs']
     job = jobs.release(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail='Unknown job_id')
