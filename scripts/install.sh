@@ -95,7 +95,22 @@ else:
 PY
 }
 
-if [[ ! -f "$CONFIG" ]]; then
+# A version bump installs into a new prefix, so config.json is absent there
+# even when /opt/marker-server/current already has the operator's file.
+# Copy that file instead of seeding a new one (which would rotate the API
+# key and drop GPU / LLM settings).
+PREV_CONFIG=""
+if [[ -f /opt/marker-server/current/config.json ]]; then
+  PREV_CONFIG="$(readlink -f /opt/marker-server/current/config.json)"
+fi
+if [[ ! -f "$CONFIG" && -n "$PREV_CONFIG" && "$PREV_CONFIG" != "$CONFIG" && -f "$PREV_CONFIG" ]]; then
+  cp -a "$PREV_CONFIG" "$CONFIG"
+  echo "Preserved config from $PREV_CONFIG"
+  KEY_STATE="$(ensure_api_key "$CONFIG")"
+  if [[ "$KEY_STATE" == "updated" ]]; then
+    echo "  Set auth.api_key (was missing/empty, or MARKER_SERVER_API_KEY override)"
+  fi
+elif [[ ! -f "$CONFIG" ]]; then
   cp "$ROOT/config.example.json" "$CONFIG"
   "$PYTHON_BIN" - "$CONFIG" "$MARKER_HOME" "${LLAMA_CPP_BINARY:-}" \
     "${MARKER_OPENAI_BASE_URL:-}" "${MARKER_OPENAI_MODEL:-}" \
@@ -222,7 +237,7 @@ UNIT_DIR=/etc/systemd/system
 systemctl stop marker-server-api.service marker-server-ui.service 2>/dev/null || true
 systemctl disable marker-server-api.service marker-server-ui.service 2>/dev/null || true
 rm -f "$UNIT_DIR/marker-server-api.service" "$UNIT_DIR/marker-server-ui.service"
-sed -e "s|/opt/marker-server/0.2.1|$PREFIX|g" \
+sed -e "s|/opt/marker-server/[0-9][^/]*|$PREFIX|g" \
     -e "s|^User=marker$|User=$MARKER_USER|" \
     -e "s|^Group=marker$|Group=$MARKER_USER|" \
     -e "s|/var/lib/marker-server|$MARKER_STATE_DIR|g" \
