@@ -1,5 +1,5 @@
 [Unit]
-Description=marker-server (jobs API + UI); uses vanilla Marker from config
+Description=marker-server (jobs API + UI) for Marker and/or Tesseract
 Wants=network-online.target
 After=network-online.target
 

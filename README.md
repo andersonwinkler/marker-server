@@ -30,8 +30,9 @@ It converts one PDF per HTTP request and returns when finished.
 | UI | `/docs` only | Drop-zone UI with progress bar |
 | Install | Inside Marker’s venv | `/opt/marker-server/<ver>/` next to Marker |
 
-Same engine underneath (`PdfConverter`). Jobs never run in parallel against
-each other (one GPU-friendly worker).
+Marker jobs still go through `PdfConverter`, one at a time on a single
+GPU-friendly worker. Tesseract is a second queue and can run while a Marker
+job is in progress. Jobs on the same engine never overlap.
 
 ## Documentation
 
@@ -51,7 +52,7 @@ marker-server/
   README.md                 ← this file
   AGENTS.md                 ← runbook for AI agents installing this project
   docs/                     ← API, configuration, pipeline, deployment
-  bin/run-server.sh         ← starts API + UI with Marker’s python + env from config
+  bin/run-server.sh         ← starts API + UI; Marker’s Python when that engine is on, otherwise the tooling venv
   server/                   ← FastAPI app (no Marker weights)
   server/static/            ← browser UI assets
   scripts/install.sh        → /opt/marker-server/<VERSION>/
@@ -137,11 +138,13 @@ Must-set / commonly edited:
 
 | Key | Meaning |
 |-----|---------|
-| `marker.home` | Absolute vanilla Marker prefix (required) |
+| `engines.marker` / `engines.tesseract` | Either or both. Absent `engines` = Marker only. Both false is rejected |
+| `marker.home` | Absolute vanilla Marker prefix (required when the Marker engine is on) |
+| `tesseract.*` | Optional fast path. Defaults: `/usr/bin/tesseract`, `/usr/bin/pdftoppm` |
 | `auth.api_key` | Bearer token for API routes when non-empty |
 | `runtime.cuda_visible_devices` | One GPU index or UUID |
 | `runtime.host` / `runtime.port` | Bind (default `127.0.0.1:8001`) |
-| `surya.inference_backend` | `null` → vLLM; or `llamacpp` / `vllm` |
+| `surya.inference_backend` | Marker only. `null` → Surya auto (vLLM on NVIDIA); or `llamacpp` / `vllm` |
 | `llm.*` | Optional vision refinement (server-only) |
 
 Full key reference: [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). Restart
@@ -160,8 +163,9 @@ GET  /api/v1/jobs/{id}/result
 DELETE /api/v1/jobs/{id}
 ```
 
-When `auth.api_key` is set: `Authorization: Bearer <key>`. Jobs are FIFO (one
-conversion at a time). Progress is numeric `done` / `total` only.
+When `auth.api_key` is set: `Authorization: Bearer <key>`. Each engine has
+its own FIFO queue (one job at a time on that engine; Marker and Tesseract
+can run together). Progress is numeric `done` / `total` only.
 
 ## UI
 
@@ -172,7 +176,8 @@ Prompts for the API key when auth is enabled.
 Engine dropdown: **Tesseract** (fast) or **Marker** (high quality; default).
 Tesseract shows a searchable multi-select language picker (from the
 installed languages, up to `tesseract.max_langs`) and an OCR-engine-mode
-choice; Marker shows the full option set. Upload, progress, and download
+choice (Legacy, Neural nets / LSTM, or Legacy + LSTM; the values sent are
+still `0`, `1`, and `2`). Marker shows the full option set. Upload, progress, and download
 flow are identical for both engines. Engines shown follow the server
 `engines` config.
 
@@ -182,8 +187,9 @@ flow are identical for both engines. Engines shown follow the server
   passes, later window owns overlap; optional table repair and LLM seam
   polish. Disabled for HTML delivery (no HTML stitcher).
 - **Profiles:** `clean`, `paginated`, `rag`, `layout`, `html`, `dual`.
-- **Stall watchdog:** no progress for `progress_stall_seconds` fails the job
-  and stops Surya’s OCR server.
+- **Stall watchdog:** no progress for `progress_stall_seconds` fails the job.
+  A Marker stall also stops Surya’s OCR server. A Tesseract stall signals
+  that worker’s process group, so `pdftoppm` and `tesseract` stop with the job.
 
 Details: [`docs/PIPELINE.md`](docs/PIPELINE.md).
 
@@ -207,8 +213,9 @@ cp config.example.json config.json
 ./bin/run-server.sh
 ```
 
-`bin/run-server.sh` probes `config.json`, exports Surya/Marker env, and execs
-Marker’s Python on `server/app.py`.
+`bin/run-server.sh` probes `config.json`. With the Marker engine on, it
+exports the Surya/Marker env and execs Marker’s Python. With Marker off, it
+execs the tooling venv (or `python3.12` / `python3`) on `server/app.py`.
 
 Example job (multipart; full API: [`docs/API.md`](docs/API.md)):
 
@@ -241,7 +248,8 @@ More: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ## Current limitations
 
-- One conversion at a time; no multi-GPU job parallelism.
+- One job at a time per engine; no multi-GPU job parallelism. Marker and
+  Tesseract can run at the same time.
 - HTML delivery is always a single Marker pass (no chunk stitcher).
 - `dual` may run Marker twice per window; progress `total` reflects passes or
   planned chunks depending on mode.

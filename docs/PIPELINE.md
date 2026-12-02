@@ -9,9 +9,15 @@ disagree, the code wins.
 
 ## Pipeline semantics
 
+Each engine has its own queue and worker. One Marker job and one Tesseract
+job can run at the same time. Jobs on the same engine are FIFO and never
+overlap.
+
+Marker:
+
 ```text
 enqueue job (upload under upload_dir, or server-local filepath)
-  → FIFO scheduler picks one job
+  → FIFO scheduler picks one Marker job
   → conversion worker loads Marker / Surya (once; ready wait)
   → probe page count
   → if chunking allowed: plan windows → Marker per window → repair/polish → stitch
@@ -19,11 +25,30 @@ enqueue job (upload under upload_dir, or server-local filepath)
   → result held in memory until TTL or DELETE
 ```
 
-- Jobs are **FIFO** and run **one at a time** (one GPU-friendly conversion
-  worker subprocess).
+Tesseract (no Marker, Surya, chunking, or LLM):
+
+```text
+enqueue job
+  → worker reports ready immediately (CUDA_VISIBLE_DEVICES cleared)
+  → PDF: pdfinfo for the page count, then pdftoppm and tesseract one page at a time
+  → image: tesseract directly
+  → plain text in markdown and output
+```
+
+- Tesseract profiles are `clean` (pages joined with a blank line) and
+  `paginated` (pages joined with `\n\n---\n\n`).
+- Progress `total` is the page count. Stages are `rasterize`, then `ocr`.
+- Each `pdftoppm` and `tesseract` invocation is limited by
+  `tesseract.timeout_seconds` (per page).
+- Cancel and stall signal the worker process group, so those children stop
+  with the job. Scratch directories use the prefix `marker-server-tess-`
+  and are removed when a worker starts and when the job finishes.
+
+Both engines:
+
 - Statuses: `queued` → `running` → `done` | `failed` | `cancelled`.
 - Progress is numeric `{done, total}` (ints). An optional sibling `stage`
-  field is telemetry only.
+  field is telemetry only. The job object includes `engine`.
 
 ## Job storage & naming
 
@@ -75,25 +100,30 @@ Prefer `clean` / `rag` / `dual` for long PDFs so chunk progress is visible.
 | Mode | `progress.total` |
 |------|------------------|
 | Chunked | Number of planned windows. With `dual`, each window may still run Marker twice internally. |
-| Single-pass | Number of Marker passes needed for the requested deliveries (e.g. `dual` often `total=2`). |
+| Single-pass Marker | Number of Marker passes needed for the requested deliveries (e.g. `dual` often `total=2`). |
+| Tesseract | Page count (`1` for an image). |
 
-Single-pass jobs update progress mainly at start/end of each pass, so the
-stall watchdog is effectively a **per-pass** limit unless you raise
-`progress_stall_seconds`.
+Single-pass Marker jobs update progress mainly at start/end of each pass, so
+the stall watchdog is effectively a **per-pass** limit unless you raise
+`progress_stall_seconds`. Tesseract updates once per page.
 
-Observed `stage` values include `running`, `probe`, `plan`, `chunk`,
+Marker `stage` values include `running`, `probe`, `plan`, `chunk`,
 `table_repair`, `seam_polish`, `stitch`, `convert`, `done`, `failed`,
-`cancelled` — treat as optional telemetry.
+`cancelled`. Tesseract uses `rasterize` and `ocr`. Treat `stage` as
+optional telemetry.
 
 ## Workers & failure
 
-- One conversion worker process; model load at startup waits up to
-  `runtime.worker_ready_seconds` (default 1800). Jobs submitted during load
-  stay queued.
+- One worker process per engine. Marker’s model load at startup waits up
+  to `runtime.worker_ready_seconds` (default 1800). Jobs submitted during
+  that load stay queued. The Tesseract worker reports ready immediately.
 - A **progress stall** (`runtime.progress_stall_seconds`, default 7200; `0`
-  disables) fails the job, kills the conversion subprocess, and stops Surya’s
-  OCR server so the next job does not reuse a hung inference backend (models
-  reload on the next job).
-- Cancel of a `running` job also terminates the subprocess.
+  disables) fails the job and kills that engine’s worker. On Marker it also
+  stops Surya’s OCR server so the next job does not reuse a hung inference
+  backend (models reload on the next Marker job). On Tesseract it signals
+  the worker process group, so `pdftoppm` and `tesseract` die even if the
+  worker has already exited.
+- Cancel of a `running` job kills the same way: Marker terminates its
+  subprocess; Tesseract signals the process group.
 - The job table is in-process: a restart drops queued/running jobs (clients
   resubmit).

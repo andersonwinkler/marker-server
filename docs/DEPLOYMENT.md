@@ -44,9 +44,13 @@ Run as any user; it re-executes under `sudo`.
 - Grants the service user read access to `marker.home` via ACL + default ACL
   on directories; keeps only Marker `cache/` + `hf/` mode `700` owned by the
   service user.
-- Installs thin HTTP deps into **Marker’s venv** (and a small local tooling
-  venv). The systemd unit runs `User=marker` and `bin/run-server.sh` with
-  Marker’s Python.
+- Installs thin HTTP deps into **Marker’s venv** when that venv exists, and
+  always into a small tooling venv under the prefix. The systemd unit runs
+  `User=marker` and `bin/run-server.sh`. That script uses Marker’s Python
+  when the Marker engine is on, and the tooling venv when it is off.
+- Rewrites the unit template’s `/opt/marker-server/<version>` paths to this
+  prefix. The file in the repo still shows a placeholder version; the
+  installed unit does not.
 - Optional seed env: `MARKER_OPENAI_*`, `LLAMA_CPP_BINARY`.
 - Writes `/etc/systemd/system/marker-server.service` and
   `systemctl daemon-reload`; enabling/starting stays manual.
@@ -80,8 +84,9 @@ sudo python3 -c "import json;print(json.load(open('/opt/marker-server/current/co
   detects the disabled Marker engine and runs on the install’s tooling venv
   (`/opt/marker-server/<version>/venv`) instead of Marker’s interpreter — no
   `marker.home` needed anywhere.
-- Verify: `curl http://127.0.0.1:8001/api/v1/tesseract/langs` returns the
-  installed languages; submit with `-F 'engine=tesseract'`.
+- Verify with the API key when one is set:
+  `GET /api/v1/tesseract/langs` returns `{langs, max_langs}` (`osd` and
+  `equ` omitted). Submit with `-F 'engine=tesseract'`.
 
 ## systemd
 
@@ -145,7 +150,9 @@ journalctl -u marker-server -f
 
 | Symptom | Likely cause / fix |
 |---|---|
-| `Marker python not found` / `marker_home_error` | `marker.home` wrong or venv missing |
+| `Marker python not found` / `marker_home_error` | Marker engine is on and `marker.home` is wrong or the venv is missing. A Tesseract-only config sets `engines.marker` false and does not need it |
+| `engine not enabled` / langs `404` | That engine is off in `engines`. Langs `503` means `tesseract --list-langs` failed |
+| Tesseract submit `400` | Bad `langs`, `oem`, `psm`, `dpi`, or `profile`; `page_range` set; or a file that is not a PDF or png/jpeg/tiff/bmp/gif/webp |
 | unit active but nothing on the port | still starting, or `runtime.host`/`port` not what you curled — `ss` / journal |
 | everything answers `401` | key empty vs header missing/malformed (`Bearer`, not `Basic`/`Token`) |
 | `POST /api/v1/jobs/path` → `403` | `runtime.allowed_input_dirs` is `[]` by default — use upload, or allowlist / `null` |

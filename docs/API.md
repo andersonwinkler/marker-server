@@ -7,7 +7,9 @@ Interactive OpenAPI: `GET /api/docs` · ReDoc: `GET /api/redoc` · Schema:
 `GET /api/openapi.json`.
 
 All conversion work is **asynchronous**: submit a job, poll progress, fetch
-the result. Jobs run **one at a time** (FIFO). Vision LLM URL/key/model are
+the result. Each engine has its own FIFO queue: one Marker job and one
+Tesseract job can run at the same time, and jobs on the same engine never
+overlap. Vision LLM URL/key/model are
 **server-only** (`config.json`); clients never send them. Pipeline semantics:
 [`PIPELINE.md`](PIPELINE.md). Deployment: [`DEPLOYMENT.md`](DEPLOYMENT.md).
 
@@ -178,7 +180,7 @@ Multipart form upload. Starts a job and returns immediately with a
 | `engine` | string | no | `marker` if enabled, else `tesseract` | `marker` \| `tesseract` (see [Engine selection](#engine-selection)) |
 | `langs` | string | no | `tesseract.default_langs` | Tesseract only. `'+'`- or comma-separated codes, e.g. `eng+deu`; at most `tesseract.max_langs` and each must be installed (see [`GET /api/v1/tesseract/langs`](#get-apiv1tesseractlangs)) |
 | `oem` | int | no | `1` | Tesseract only. OCR engine mode: `0` legacy \| `1` LSTM \| `2` legacy+LSTM |
-| `psm` | int\|string | no | `3` | Tesseract only. Page segmentation: `0`–`13` or a symbolic name. `auto` is `3`; `single_block` is `6` |
+| `psm` | int\|string | no | `3` | Tesseract only. Page segmentation `0`–`13`, or a name: `osd_only` `auto_osd` `auto_only` `auto` `single_column` `single_block_vert_text` `single_block` `single_line` `single_word` `circle_word` `single_char` `sparse_text` `sparse_text_osd` `raw_line` (those names are `0` through `13` in that order). `auto` is `3`; `single_block` is `6` |
 | `dpi` | int | no | `tesseract.default_dpi` | Tesseract only. Rasterization DPI, `72`–`tesseract.max_dpi` |
 | `profile` | string | no | `clean` | Delivery profile (see [Profiles](#profiles)). Tesseract only accepts `clean` \| `paginated` |
 | `page_range` | string | no | all pages | e.g. `0,5-10,20` (0-based). **Disables auto-chunking** for this request. Not supported with `engine=tesseract` |
@@ -376,9 +378,10 @@ connection.
 Cancel an active job, or release a finished one early (free memory).
 
 - If `queued`: removed from queue → `cancelled` immediately
-- If `running`: the conversion subprocess is **terminated**, so cancel/stall
-  unblocks the queue even when Marker is hung mid-pass (models reload on the
-  next job)
+- If `running`: that engine’s worker is killed, so cancel unblocks its
+  queue. Marker terminates its subprocess (models reload on the next Marker
+  job). Tesseract signals the process group, so `pdftoppm` and `tesseract`
+  stop too
 - If `done` / `failed` / `cancelled`: job (and result) are dropped from memory
   immediately
 
@@ -407,7 +410,8 @@ Returned by upload, path submit, status, and cancel.
   "finished_at": null,
   "progress": { "done": 2, "total": 7 },
   "stage": "chunk",
-  "error": null
+  "error": null,
+  "engine": "marker"
 }
 ```
 
@@ -415,7 +419,7 @@ Returned by upload, path submit, status, and cancel.
 
 | Value | Meaning |
 |-------|---------|
-| `queued` | Waiting behind other jobs |
+| `queued` | Waiting on this engine’s queue |
 | `running` | Worker is converting |
 | `done` | Result available at `/result` |
 | `failed` | See `error`; `/result` returns HTTP 500 JSON |
@@ -425,23 +429,27 @@ Returned by upload, path submit, status, and cancel.
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `done` | int | Completed units (chunks finished, or Marker passes) |
-| `total` | int | Planned units (`0` until planning finishes) |
+| `done` | int | Completed units (Marker chunks or passes, or Tesseract pages finished) |
+| `total` | int | Planned units (`0` until planning finishes). Tesseract: page count |
 
 Clients that want a percentage compute `done / total` themselves. There is no
 fraction field and no human-readable progress string.
 
 The server uses these updates for **stall detection**: if no progress callback
-arrives for `progress_stall_seconds`, the job is failed, the conversion worker
-is killed, and the Surya OCR server is stopped so the queue continues cleanly.
+arrives for `progress_stall_seconds`, the job is failed and that engine’s
+worker is killed so its queue continues. A Marker stall also stops Surya’s
+OCR server. A Tesseract stall signals the worker process group, so
+`pdftoppm` and `tesseract` die with the job and Surya is left alone.
 Total job duration can exceed that as long as units keep completing. Details:
 [`PIPELINE.md`](PIPELINE.md).
 
 #### `stage` (informational)
 
-Examples: `running`, `probe`, `plan`, `chunk`, `table_repair`, `seam_polish`,
-`stitch`, `convert`, `done`, `failed`, `cancelled`. Treat as optional
-telemetry; **`done`/`total` are authoritative for progress.**
+Marker examples: `running`, `probe`, `plan`, `chunk`, `table_repair`,
+`seam_polish`, `stitch`, `convert`, `done`, `failed`, `cancelled`.
+Tesseract examples: `rasterize`, `ocr`, `done`. Treat as optional
+telemetry; **`done`/`total` are authoritative for progress.** For Tesseract,
+`total` is the page count (`1` for an image).
 
 ### Profiles
 
@@ -513,8 +521,16 @@ telemetry; **`done`/`total` are authoritative for progress.**
 | `blocks` | Profile/flags request blocks |
 | `output` | Legacy single blob: primary delivery (markdown, html, or JSON string of blocks) |
 | `images` | Per `image_delivery` (`none` → `{}`; `refs_only` → keys with empty strings) |
-| `chunking` | Always; `enabled: false` for single-pass jobs |
-| `llm_model` | Non-null only if this job used the vision LLM |
+| `chunking` | Marker results. `enabled: false` for single-pass jobs. Absent on Tesseract results |
+| `llm_model` | Marker results. Non-null only if this job used the vision LLM |
+| `tesseract_version` | Tesseract results |
+| `marker_version` / `surya_version` | Marker results |
+
+A Tesseract result is plain text in `markdown` and `output` (`format` is
+`markdown`). `html` and `blocks` are null, `images` is `{}`, and `metadata`
+is null. `document.page_count` is the number of pages OCR'd. `clean` joins
+pages with a blank line; `paginated` joins them with `\n\n---\n\n`. There is
+no `chunking` object.
 
 #### Block object
 
@@ -589,15 +605,18 @@ blocks = data.get('blocks') or []
    proxy as well.
 2. **Timeouts:** conversion jobs have **no absolute wall-clock limit**. They
    fail if no progress update arrives for `runtime.progress_stall_seconds`
-   (default 7200); the conversion **subprocess is killed** and Surya’s
-   detached OCR server is stopped. Marker models reload on the next job. HTTP
-   timeouts on clients/proxies should cover upload/result transfer and status
-   polls only — not total conversion time. Single-pass jobs only emit progress
-   at start/end, so the stall timer is effectively a per-pass limit. Worker
-   model-load wait is `runtime.worker_ready_seconds` (default 1800); jobs
-   submitted during load stay queued.
-3. **Concurrency:** submitting many jobs is fine; they queue. Only one runs.
-   Don’t also run Marker CLI on the same GPU during a heavy job.
+   (default 7200); that engine’s worker is killed. A Marker stall also stops
+   Surya’s detached OCR server (models reload on the next Marker job). A
+   Tesseract stall signals the worker process group. HTTP timeouts on
+   clients/proxies should cover upload/result transfer and status polls
+   only — not total conversion time. Single-pass Marker jobs only emit
+   progress at start/end, so the stall timer is effectively a per-pass
+   limit. Tesseract emits progress per page. Marker model-load wait is
+   `runtime.worker_ready_seconds` (default 1800); jobs submitted during
+   load stay queued. The Tesseract worker reports ready immediately.
+3. **Concurrency:** submitting many jobs is fine; each engine queues its
+   own. One job runs per engine, so Marker and Tesseract can overlap.
+   Don’t also run Marker CLI on the same GPU during a heavy Marker job.
 4. **Chunking + `page_range`:** a non-empty `page_range` turns off auto
    page-block splitting for that request. Any request that includes HTML
    (`profile=html` or `include_html=true`) always uses a single Marker pass

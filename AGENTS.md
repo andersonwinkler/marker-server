@@ -7,9 +7,21 @@ are the ones that actually bite.
 
 ## 0. Ground rules
 
-- This repo does **not** vendor Marker, Torch, or Surya weights. Vanilla
-  Marker must already exist (or the user must tell you where to put it). The
-  server process runs under **Marker’s** Python (`marker.home/venv/bin/python`).
+- This repo does **not** vendor Marker, Torch, Surya weights, or Tesseract.
+  The server serves **Marker, Tesseract, or both**. Each enabled engine has
+  its own queue and worker, so a long Marker job does not block Tesseract.
+- **Marker** (`engines.marker`, default on): vanilla Marker must already
+  exist. The process runs under **Marker’s** Python
+  (`marker.home/venv/bin/python`). `marker.home` is required in `config.json`.
+- **Tesseract** (`engines.tesseract`, default off): a distro `tesseract`
+  plus poppler `pdftoppm` and `pdfinfo` (same directory as `pdftoppm`).
+  CPU-only; no Marker, GPU, or Surya. **Tesseract-only**
+  (`engines.marker=false`) runs on the install’s tooling venv
+  (`/opt/marker-server/<VERSION>/venv` or the checkout’s `venv`) and does
+  not need `marker.home`.
+- A missing `engines` key is the legacy default: Marker on, Tesseract off.
+  Both `false` is rejected when the config loads. Do not flip either flag
+  on an existing config unless the user asked.
 - Never commit or echo `config.json` (it holds `auth.api_key` and optional LLM
   secrets; it is not for the repo). To read the key back, use `python3 -c` on
   the file, and don’t paste it into logs or reports.
@@ -23,7 +35,12 @@ are the ones that actually bite.
 
 ## 1. Prerequisites
 
-Check these first; stop and ask if Marker is missing:
+The server can run with Marker, Tesseract, or both. Check whichever engines
+this install will actually serve. Stop and ask if a required one is missing.
+Do not enable Tesseract, or turn Marker off, unless the user asked.
+
+Marker (default; also any config with `engines.marker` true or no `engines`
+key):
 
 ```bash
 python3 --version                      # for install tooling (≥ 3.9; 3.12 preferred)
@@ -40,7 +57,15 @@ MARKER_PY=/path/to/marker/venv/bin/python   # from the search above
 "$MARKER_PY" -c "import marker; print('marker ok')"
 ```
 
-Optional (ask before assuming):
+Tesseract (only when it will be enabled):
+
+```bash
+command -v tesseract pdftoppm pdfinfo
+tesseract --version
+# pdfinfo must sit beside pdftoppm (the server derives it from pdftoppm_binary)
+```
+
+Optional, and only for the Marker engine (ask before assuming):
 
 - NVIDIA GPU + driver for GPU OCR (recommended).
 - Docker + NVIDIA Container Toolkit only if Surya will use the default **vLLM**
@@ -50,16 +75,17 @@ Optional (ask before assuming):
 - An OpenAI-compatible vision endpoint for `llm.use_llm` (tables/equations /
   seam polish). Default is off — do not invent URLs or keys.
 
-If no Marker install exists, stop and ask the user where it should live (or
-whether to install vanilla Marker first). Do not claim success with a
-placeholder `marker.home`.
+If Marker will be served and no Marker install exists, stop and ask where it
+should live (or whether to install vanilla Marker first). Do not claim success
+with a placeholder `marker.home`. If the user wants Tesseract only, Marker is
+not required — set `engines.marker` false and `engines.tesseract` true.
 
 ## 2. Packaged install (system service)
 
 Default path when the user wants a system service. From the repo checkout:
 
 ```bash
-export MARKER_HOME=/path/to/vanilla/marker   # required; absolute prefix
+export MARKER_HOME=/path/to/vanilla/marker   # required when the Marker engine stays on
 # optional:
 #   MARKER_SERVER_API_KEY=…     # else install generates one when missing/empty
 #   MARKER_USER=marker
@@ -72,8 +98,19 @@ export MARKER_HOME=/path/to/vanilla/marker   # required; absolute prefix
 `install.sh` re-executes under `sudo`. It installs to
 `/opt/marker-server/<VERSION>/`, symlinks `/opt/marker-server/current`, writes
 `config.json` (`root:marker` mode `640`), installs thin HTTP deps into
-**Marker’s** venv, and drops `marker-server.service`. Enabling stays manual.
-Details: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+**Marker’s** venv when that venv exists (and always into a small tooling
+venv under the prefix), and drops `marker-server.service`. The unit template
+still contains a placeholder `/opt/marker-server/<old-version>` path; install
+rewrites it to the new prefix. Enabling stays manual. A fresh config is
+seeded from `config.example.json` (Marker on, Tesseract off) and
+`marker.home` is set from `MARKER_HOME`. An upgrade copies the previous
+`current/config.json` instead of reseeding. Details:
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+Tesseract-only: Marker’s venv may be absent (install warns and continues).
+Before starting, set `engines.marker` false and `engines.tesseract` true.
+`bin/run-server.sh` then uses the tooling venv and does not require
+`marker.home`.
 
 Rollback: `./scripts/uninstall.sh` (`--all`, `--purge`). Leaves Marker under
 `marker.home` untouched. On upgrade, install also removes legacy
@@ -85,7 +122,10 @@ Only when the user wants a repo-local process instead of `/opt`:
 
 ```bash
 cp config.example.json config.json
-# set marker.home (absolute), auth.api_key, runtime.*, llm.* as needed
+# Marker on (the example default): set marker.home (absolute).
+# Tesseract: set engines.tesseract true (and engines.marker false for
+# Tesseract-only — marker.home is then not required).
+# auth.api_key, runtime.*, llm.* as needed
 ./bin/run-server.sh
 ```
 
@@ -106,12 +146,14 @@ Important keys (see `config.example.json` / [`docs/CONFIGURATION.md`](docs/CONFI
 
 | Key | Notes |
 |-----|--------|
-| `marker.home` | Absolute vanilla Marker prefix (must import) |
+| `engines.marker` / `engines.tesseract` | Either or both. Missing `engines` = Marker on, Tesseract off. Both false is rejected |
+| `marker.home` | Absolute vanilla Marker prefix. Required in the file when the Marker engine is on. Not used for Tesseract-only |
+| `tesseract.binary` / `tesseract.pdftoppm_binary` | Absolute paths. Defaults `/usr/bin/tesseract` and `/usr/bin/pdftoppm`. `pdfinfo` is the sibling of `pdftoppm` |
 | `auth.api_key` | Non-empty → Bearer required on `/api/v1/…` |
 | `runtime.host` / `runtime.port` | Default `127.0.0.1:8001` (UI + API) |
-| `runtime.cuda_visible_devices` | Prefer a stable GPU UUID when device order can change |
-| `surya.inference_backend` | `null` → Surya auto (vLLM on NVIDIA); or `vllm` / `llamacpp` |
-| `llm.*` | Server-only; clients never send endpoint/key |
+| `runtime.cuda_visible_devices` | Marker/Surya only. Prefer a stable GPU UUID when device order can change |
+| `surya.inference_backend` | Marker only. `null` → Surya auto (vLLM on NVIDIA); or `vllm` / `llamacpp` |
+| `llm.*` | Marker only; server-side. Clients never send endpoint/key |
 
 Read the API key (do not print it in reports):
 
@@ -140,19 +182,25 @@ curl -s -o /dev/null -w '%{http_code}\n' "$BASE/api/v1/version"    # 401 when ke
 curl -s -o /dev/null -w '%{http_code}\n' \
   -H "Authorization: Bearer $KEY" "$BASE/api/v1/version"          # 200
 curl -s -H "Authorization: Bearer $KEY" "$BASE/api/v1/version" \
-  | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d.get("marker_home"); print("version ok")'
+  | python3 -c 'import sys,json; d=json.load(sys.stdin); e=d.get("engines") or {}; assert e.get("marker") or e.get("tesseract"); assert (not e.get("marker")) or d.get("marker_home"); print("version ok", e)'
 curl -s -o /dev/null -w '%{http_code}\n' \
   -H "Authorization: Bearer $KEY" "$BASE/api/v1/jobs/nonexistent0000"  # 404
 ```
 
-UI must be the Marker drop-zone page (not the old short API index). Auth probe:
-unauthenticated `/api/v1/version` → `401` when a key is configured.
+UI must be the drop-zone page (not the old short API index). The engine
+menu lists only what `engines` in `/api/v1/version` marks true. Auth probe:
+unauthenticated `/api/v1/version` → `401` when a key is configured. When
+Tesseract is on, `GET /api/v1/tesseract/langs` is `200` with `langs` and
+`max_langs` (`404` when that engine is off, `503` when the probe fails).
 
 ## 6. End-to-end proof (required before claiming success)
 
-Create a tiny PDF and drive one job through (first convert can take a long
-time while models load — wait; do not treat silence as failure until
-`progress_stall_seconds`):
+Prove **each enabled engine** with one job. Do not turn an engine on just
+to have a second proof. Marker’s first convert can take a long time while
+models load — wait; do not treat silence as failure until
+`progress_stall_seconds`. A Tesseract job does not load those models.
+
+Create a tiny PDF once:
 
 ```bash
 BASE=http://127.0.0.1:8001
@@ -187,23 +235,41 @@ curl -sS -H "Authorization: Bearer $KEY" "$BASE/api/v1/jobs/$ID/result" -o /tmp/
 python3 -c 'import json; d=json.load(open("/tmp/marker-agent-result.json")); assert d.get("success") is not False; print("result keys", sorted(d)[:12])'
 ```
 
-Success = job `status:"done"` and a result payload with markdown/output (or
-blocks for RAG profiles). On `failed`, read `error` / journal and match against
+Run that block only when Marker is enabled. `engine` omitted selects Marker
+when it is on. Success = `status:"done"` and a result with markdown/output
+(or blocks for RAG profiles).
+
+**Tesseract** proof, when that engine is enabled (same PDF; this one is
+fast):
+
+```bash
+JOB=$(curl -sS -F 'file=@/tmp/marker-agent-smoke.pdf' -F 'engine=tesseract' \
+  -F 'profile=clean' \
+  -H "Authorization: Bearer $KEY" "$BASE/api/v1/jobs")
+```
+
+Poll the same way. Success = `status:"done"` and a result whose `markdown`
+/ `output` are present, with `tesseract_version` set and `html` / `blocks`
+null. On `failed`, read `error` / journal and match against
 [`docs/API.md`](docs/API.md) — never conclude from a single early poll.
 
-API-surface-only variant (no GPU / models not loadable, e.g. CI): say so
-explicitly and verify only §5 — do not describe it as a working conversion
-install.
+API-surface-only variant (no GPU / Marker models not loadable, e.g. CI):
+say so explicitly and verify only §5 for Marker — do not describe that as a
+working Marker conversion. If Tesseract is enabled, the Tesseract job above
+is still the conversion proof; it does not need a GPU.
 
 ## 7. Failure modes you will actually hit
 
 | Symptom | Cause / fix |
 |---|---|
-| `Marker python not found` / `marker_home_error` | `marker.home` wrong or venv missing — fix path; re-check §1 |
+| `Marker python not found` / `marker_home_error` | Marker engine is on and `marker.home` is wrong or the venv is missing — fix the path; re-check §1. Expected on a Tesseract-only config only if `engines.marker` is still true |
+| config rejected at startup, both engines false | set `engines.marker` and/or `engines.tesseract` true. A missing `engines` key is Marker-only, which is valid |
+| `engine not enabled` (`400`) or langs `404` | that engine is off. `503` on `/api/v1/tesseract/langs` means the binary probe failed |
+| Tesseract job `400` at submit | bad `langs` / `oem` / `psm` / `dpi` / `profile`, a `page_range`, or a file type other than PDF or png/jpeg/tiff/bmp/gif/webp. Not a failed job |
 | unit active but nothing on the port | still starting, or `runtime.host`/`port` not what you curled — `ss` / journal |
 | everything answers `401` | key empty vs header missing/malformed (`Bearer`, not `Basic`/`Token`); UI key ≠ `auth.api_key` |
 | `POST /api/v1/jobs/path` → `403` | `runtime.allowed_input_dirs` is `[]` by default — use upload, or allowlist dirs / set `null` |
-| convert hangs then `failed` stall | no progress for `progress_stall_seconds`; check GPU/Surya/OCR server in journal; raise stall only if progress is truly sparse |
+| convert hangs then `failed` stall | no progress for `progress_stall_seconds`. Marker: check GPU/Surya in the journal (the stall also stops Surya’s OCR server). Tesseract: the stall signals the worker process group, so `pdftoppm` / `tesseract` should die with the job. Raise stall only if progress is truly sparse |
 | vLLM / docker errors | service user needs docker **or** switch to `llamacpp` + `LLAMA_CPP_BINARY` / `MARKER_DOCKER=0` |
 | UI loads but API calls 404 under a reverse-proxy prefix | proxy must forward the whole prefix to `:8001/`; UI uses relative `./api/v1` (see `apache/marker-proxy.conf.example`) |
 | looking for `:8002` or `/marker-api/` | obsolete split UI/API layout — one port, paths under `/api/` |
@@ -221,10 +287,14 @@ add a second upstream for a UI port. After reload, re-check UI and
 
 ## 9. Report
 
-Your final answer must state, with command outputs as evidence: Marker home +
-that `import marker` works on its venv Python, install prefix / unit state (or
-dev `run-server.sh`), §5 probe results (UI/docs/401/200/404), the job id and
-final status + that a result payload was fetched, anything you could **not**
-verify (GPU, LLM, OCR backend), and anything changed outside the repo
-(systemd units, users, `/opt`, reverse-proxy configs, intranet links).
-Never include the raw API key or LLM secrets in the report.
+Your final answer must state, with command outputs as evidence: which
+engines are enabled; when Marker is on, Marker home and that `import marker`
+works on its venv Python; when Tesseract is on, that `tesseract` /
+`pdftoppm` / `pdfinfo` were found; install prefix / unit state (or dev
+`run-server.sh`); §5 probe results (UI/docs/401/200/404, and langs when
+Tesseract is on); one job id and final status per enabled engine, plus that
+a result payload was fetched; anything you could **not** verify (GPU, LLM,
+Surya backend — not applicable to a Tesseract-only run); and anything
+changed outside the repo (systemd units, users, `/opt`, reverse-proxy
+configs, intranet links). Never include the raw API key or LLM secrets in
+the report.

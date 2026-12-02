@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Launch marker-server (API + UI) using the vanilla Marker interpreter from config.json.
+# Launch marker-server (API + UI). Marker’s Python when that engine is on;
+# the tooling venv (or python3) when the server is Tesseract-only.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -8,7 +9,7 @@ export MARKER_SERVER_CONFIG="$CONFIG"
 
 if [[ ! -f "$CONFIG" ]]; then
   echo "Missing config: $CONFIG" >&2
-  echo "Copy config.example.json to config.json and set marker.home + llm.*" >&2
+  echo "Copy config.example.json to config.json and set engines, marker.home (when Marker is on), and llm.*." >&2
   exit 1
 fi
 

@@ -22,10 +22,11 @@ Path resolution order (`server/config.py`):
 `config.example.json` is the authoritative template. Restart the service after
 edits. Packaged installs keep `config.json` as `root:marker` mode `640`.
 
-The packaged install seeds `/opt/marker-server/current/config.json` from the
-template, sets `marker.home` from `MARKER_HOME`, fills `auth.api_key`
-(generated, or `MARKER_SERVER_API_KEY`), and can seed LLM / `LLAMA_CPP_BINARY`
-from env.
+A first install seeds `config.json` from the template, sets `marker.home`
+from `MARKER_HOME`, fills `auth.api_key` (generated, or
+`MARKER_SERVER_API_KEY`), and can seed LLM / `LLAMA_CPP_BINARY` from env.
+An upgrade copies the previous `current/config.json` instead, and fills
+`auth.api_key` only when it is missing or empty.
 
 `MARKER_SERVER_API_KEY` overrides `auth.api_key` when set to a non-empty
 value. Empty / missing `auth.api_key` disables API authentication (not
@@ -61,7 +62,7 @@ would be nothing to serve.
 
 | Key | Meaning |
 |-----|---------|
-| `home` | Absolute vanilla Marker prefix (required when the `marker` engine is enabled). Also accept `MARKER_HOME`. |
+| `home` | Absolute vanilla Marker prefix. Required in this file when `engines.marker` is true. `MARKER_HOME` is only a fallback for the runtime lookup when the file omits `home`; it does not satisfy that check. Ignored when the Marker engine is off. |
 | `python` | Optional interpreter override; default `home/venv/bin/python` (or `MARKER_PYTHON`) |
 
 ## `tesseract`
@@ -73,7 +74,7 @@ point at a non-distro install.
 |-----|---------|---------|
 | `binary` | `/usr/bin/tesseract` | Absolute path to the Tesseract executable |
 | `pdftoppm_binary` | `/usr/bin/pdftoppm` | Absolute path used to rasterize PDFs (poppler-utils). Page count uses `pdfinfo` in the same directory |
-| `tessdata_dir` | `null` | `null` = Tesseract’s own default (`/usr/share/tesseract-ocr/5/tessdata`) |
+| `tessdata_dir` | `null` | `null` omits `--tessdata-dir` and the binary uses its compiled default. An absolute path overrides that |
 | `default_langs` | `"eng"` | Used when a request omits `langs` (`'+'`-separated) |
 | `max_langs` | `5` | Upper bound on languages per request (also enforced in the UI picker) |
 | `default_dpi` | `300` | PDF rasterization DPI when a request omits `dpi` |
@@ -102,8 +103,8 @@ own queue, in parallel with Marker jobs.
 | `upload_dir` | `<prefix>/uploads` | Temp uploads |
 | `max_upload_bytes` | `536870912` | Reject larger uploads; also enforce at the reverse proxy |
 | `job_ttl_seconds` | `3600` | Drop finished jobs (including results) after this many seconds; `DELETE` releases early. Effective floor in code: **60** seconds. |
-| `progress_stall_seconds` | `7200` | Fail a job if no progress update arrives for this long, then **kill the conversion subprocess**, **stop Surya’s OCR server**, and continue the queue. A long job is fine if progress keeps moving. `0` disables. Single-pass jobs only update at start/end of each Marker pass, so this is effectively a per-pass limit — raise it for huge one-shot HTML converts. |
-| `worker_ready_seconds` | `1800` | How long to wait for the conversion worker to load models and report ready. Jobs submitted during load stay queued. |
+| `progress_stall_seconds` | `7200` | Fail a job if no progress update arrives for this long, then kill that engine’s worker and continue its queue. A Marker stall also **stops Surya’s OCR server**. A Tesseract stall signals the worker process group (`pdftoppm` and `tesseract` die with the job) and does not touch Surya. A long job is fine if progress keeps moving. `0` disables. Single-pass Marker jobs only update at start/end of each pass, so this is effectively a per-pass limit — raise it for huge one-shot HTML converts. Tesseract updates once per page. |
+| `worker_ready_seconds` | `1800` | How long to wait for the worker to report ready. Marker spends this loading models; jobs submitted during load stay queued. The Tesseract worker reports ready immediately. |
 | `allowed_input_dirs` | `[]` | Allowlist for `POST /api/v1/jobs/path`. `[]` disables path convert; `null` allows any path the service user can read. |
 
 ## `surya`
